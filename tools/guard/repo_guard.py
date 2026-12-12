@@ -75,8 +75,14 @@ TAG_HEADERS = ("object", "type", "tag", "tagger")
 SIGNATURE_HEADERS = ("gpgsig", "gpgsig-sha256")
 HEADER_NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 ENCODING_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
-ARMOUR_BEGIN_RE = re.compile(r"-----BEGIN (?P<label>[A-Z0-9][A-Z0-9 ]{0,40})-----")
+# The signature formats git writes: OpenPGP, SSH and X.509. No other armour label is
+# accepted, so a header cannot carry, say, an armoured key past the content rules.
+ARMOUR_BEGIN_RE = re.compile(
+    r"-----BEGIN (?P<label>PGP SIGNATURE|SSH SIGNATURE|SIGNED MESSAGE)-----"
+)
 ARMOUR_BODY_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}|=[A-Za-z0-9+/]{4}")
+# The armour header keys of RFC 4880, each with a short printable-ASCII value.
+ARMOUR_HEADER_RE = re.compile(r"(?:Version|Comment|MessageID|Hash|Charset): [ -~]{0,200}")
 
 RULE_IDS = (
     "top-level",
@@ -672,23 +678,38 @@ def name_key(name: str) -> str:
     return "0" + text_key(name)
 
 
-def is_armour(value: str) -> bool:
-    """Return True if a signature header value is a well-formed ASCII-armoured block."""
-    lines = value.split("\n")
+def armour_headers(value: str) -> list[str] | None:
+    """Return the ``Key: value`` lines of an ASCII-armoured block, or None if it is malformed.
+
+    A well-formed block is a BEGIN line with a signature label, base64 lines and the
+    matching END line. An OpenPGP signature may start with ``Key: value`` lines closed by
+    an empty line (older clients write ``Version:`` and ``Comment:`` there). Empty lines
+    after the END line are accepted: GitHub ends the signature of every commit it signs
+    with one.
+    """
+    lines = value.rstrip("\n").split("\n")
     begin = ARMOUR_BEGIN_RE.fullmatch(lines[0])
-    return (
-        begin is not None
-        and len(lines) >= 2
-        and lines[-1] == f"-----END {begin.group('label')}-----"
-        and all(ARMOUR_BODY_RE.fullmatch(line) for line in lines[1:-1])
-    )
+    if begin is None or len(lines) < 2 or lines[-1] != f"-----END {begin.group('label')}-----":
+        return None
+    body = lines[1:-1]
+    count = 0
+    while count < len(body) and ARMOUR_HEADER_RE.fullmatch(body[count]):
+        count += 1
+    if count and (
+        begin.group("label") != "PGP SIGNATURE" or count == len(body) or body[count] != ""
+    ):
+        return None
+    if not all(ARMOUR_BODY_RE.fullmatch(line) for line in body[count:]):
+        return None
+    return body[:count]
 
 
 def header_value_ok(key: str, value: str) -> bool:
     """Return True if an allowed header's value has the expected shape.
 
     Identity headers and tag names are checked by the identity and name rules.
-    Signatures must be well-formed armour and are not content-scanned.
+    Signatures must be well-formed armour. Their base64 data is not content-scanned;
+    their ``Key: value`` lines are checked by the name rules.
     """
     if key in ("tree", "parent", "object"):
         return OID_RE.fullmatch(value) is not None
@@ -697,7 +718,7 @@ def header_value_ok(key: str, value: str) -> bool:
     if key == "encoding":
         return ENCODING_RE.fullmatch(value) is not None
     if key in SIGNATURE_HEADERS:
-        return is_armour(value)
+        return armour_headers(value) is not None
     return True
 
 
@@ -824,13 +845,20 @@ class Scanner:
     def check_headers(
         self, label: str, headers: dict[str, list[str]], allowed: tuple[str, ...]
     ) -> None:
-        """Allow only the expected object headers, each with a well-formed value."""
+        """Allow only the expected object headers, each with a well-formed value.
+
+        The ``Key: value`` lines of a signature are also checked by the name rules.
+        """
         for key, values in headers.items():
             shown = self.redact(key) if HEADER_NAME_RE.fullmatch(key) else "(unprintable name)"
             if key not in allowed:
                 self.report("object-header", label, f"unexpected header {shown}")
             elif not all(header_value_ok(key, value) for value in values):
                 self.report("object-header", label, f"malformed {shown} header")
+            elif key in SIGNATURE_HEADERS:
+                for value in values:
+                    for line in armour_headers(value) or ():
+                        self.check_name(label, line, "signature header")
 
     def _glob_any(self, path: str, globs: Iterable[str], lower: bool = False) -> bool:
         candidate = path.lower() if lower else path
