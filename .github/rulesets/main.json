@@ -37,6 +37,7 @@
           { "context": "audit", "integration_id": 15368 },
           { "context": "guards", "integration_id": 15368 },
           { "context": "sensitive-paths", "integration_id": 15368 },
+          { "context": "pr-title", "integration_id": 15368 },
           { "context": "review" }
         ]
       }
