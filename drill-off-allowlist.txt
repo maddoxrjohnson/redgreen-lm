@@ -1,0 +1,1 @@
+This file is outside the path allowlist. It exists only to check that the leak guard blocks the merge.
