@@ -1,0 +1,79 @@
+# Default-deny: ignore everything at the top level, then re-include an explicit
+# allowlist. A new top-level file or directory stays untracked until it is listed
+# here AND in tools/guard/policy.toml (the guard enforces the same lists on every
+# commit and push, even for files force-added past this file).
+/*
+!/.gitignore
+!/.gitattributes
+!/.github/
+!/README.md
+!/LICENSE
+!/NOTICE
+!/CONTRIBUTING.md
+!/SECURITY.md
+!/CHANGELOG.md
+!/pyproject.toml
+!/uv.lock
+!/Makefile
+!/configs/
+!/src/
+!/tools/
+!/tests/
+!/fixtures/
+!/benchmarks/
+!/docs/
+
+# Documentation is default-deny too: only these documents are publishable.
+/docs/*
+!/docs/architecture.md
+!/docs/evaluation-protocol.md
+!/docs/cost-method.md
+!/docs/threat-model.md
+!/docs/licences.md
+!/docs/data-card.md
+!/docs/model-card.md
+
+# Everything below is ignored at any depth, even inside allowlisted directories.
+
+# Environment files
+.env
+.env.*
+*.env
+
+# Keys and credentials
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+credentials*.json
+
+# Python and tool caches, virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# Editor and OS files
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Model weights and other binary artifacts
+*.gguf
+*.safetensors
+*.bin
+*.pt
+
+# Raw data
+**/data/raw/

@@ -1,0 +1,173 @@
+# Leak-prevention policy enforced by repo_guard.py.
+#
+# This file is the single source of policy. The guard always reads the copy next to
+# itself, never the copy inside the revision being checked, so a branch cannot weaken
+# its own checks. The top-level and docs allowlists must match .gitignore exactly
+# (a test checks this).
+
+[paths]
+# First path component of every tracked file.
+top_level_allow = [
+    ".gitignore",
+    ".gitattributes",
+    ".github",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "pyproject.toml",
+    "uv.lock",
+    "Makefile",
+    "configs",
+    "src",
+    "tools",
+    "tests",
+    "fixtures",
+    "benchmarks",
+    "docs",
+]
+
+# Exact relative paths of the documents that may be published under docs/.
+docs_allow = [
+    "docs/architecture.md",
+    "docs/evaluation-protocol.md",
+    "docs/cost-method.md",
+    "docs/threat-model.md",
+    "docs/licences.md",
+    "docs/data-card.md",
+    "docs/model-card.md",
+]
+
+# Path components starting with "." that are allowed at any depth.
+dot_allow = [".gitignore", ".gitattributes", ".gitkeep"]
+
+# Path components starting with "." that are allowed only as the first component.
+dot_allow_top_level = [".github"]
+
+# Prose files are allowed only at the places listed below (plus top-level allowlisted
+# files, docs_allow entries and README.md in any directory).
+prose_suffixes = [".md", ".mdx", ".rst", ".markdown", ".adoc", ".org", ".ipynb"]
+prose_allow_globs = [
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    ".github/ISSUE_TEMPLATE/**",
+    "fixtures/**",
+    "benchmarks/**",
+]
+
+# File names (basename, case-insensitive) that are never allowed.
+forbidden_name_globs = [
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.keystore",
+    "id_rsa*",
+    "id_dsa*",
+    "id_ecdsa*",
+    "id_ed25519*",
+    "*.env",
+    "credentials*.json",
+    "service-account*.json",
+    "*.tfstate",
+]
+
+# Paths allowed to exceed max_file_bytes.
+large_file_allow_globs = ["uv.lock"]
+
+# A blob with a NUL byte anywhere that is not plausible UTF-16/UTF-32 text is binary.
+# Binary files are rejected unless their path matches one of these (case-insensitive);
+# allowed binaries are still checked with the built-in secret patterns.
+binary_allow_globs = ["*.png", "*.gif"]
+
+[limits]
+max_file_bytes = 1048576
+
+# High-signal secret shapes. Matches are reported by name only, never by value.
+[[secret]]
+name = "private key block"
+pattern = '-----BEGIN[ A-Z0-9_-]*PRIVATE KEY( BLOCK)?-----'
+
+[[secret]]
+name = "AWS access key id"
+pattern = '\b(AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b'
+
+[[secret]]
+name = "GitHub token"
+pattern = '\b(ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{36,}'
+
+[[secret]]
+name = "GitHub fine-grained token"
+pattern = '\bgithub_pat_[A-Za-z0-9_]{22,}'
+
+[[secret]]
+name = "sk-prefixed API key"
+pattern = '\bsk-(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}'
+
+[[secret]]
+name = "Hugging Face token"
+pattern = '\bhf_[A-Za-z0-9]{30,}'
+
+[[secret]]
+name = "Google API key"
+pattern = '\bAIza[0-9A-Za-z_-]{35}'
+
+[[secret]]
+name = "Slack token"
+pattern = '\bxox[abposr]-[A-Za-z0-9-]{10,}'
+
+[[secret]]
+name = "credential assignment"
+pattern = '''(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*["'](?!\$\{|<\|)[^"']{16,}["']'''
+
+[personal_data]
+# The lookbehind keeps matching linear on long runs of address characters.
+email_pattern = '(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'
+# An address is allowed when any of these regexes matches it.
+email_allow = [
+    '(?i)@([a-z0-9-]+\.)*example\.(com|org|net)$',
+    '(?i)@users\.noreply\.github\.com$',
+    '(?i)^noreply@github\.com$',
+    '(?i)^git@(github|gitlab)\.com$',
+]
+# Commit author, committer and tagger e-mails must match one of these (GitHub no-reply forms).
+identity_email_allow = [
+    '^[0-9]+\+[A-Za-z0-9-]+(\[bot\])?@users\.noreply\.github\.com$',
+    '^[A-Za-z0-9-]+(\[bot\])?@users\.noreply\.github\.com$',
+    '^noreply@github\.com$',
+]
+home_path_patterns = [
+    '/home/[A-Za-z0-9._-]+',
+    '/Users/[A-Za-z0-9._-]+',
+    '(?i)\b[A-Z]:\\+Users\\+[A-Za-z0-9._-]+',
+    '(?i)/mnt/[a-z]/Users/[A-Za-z0-9._-]+',
+]
+# A home path is allowed when it (with a trailing "/") starts with one of these.
+home_path_allow = ["/home/runner/", "/home/user/", "/home/sandbox/", "/home/nonroot/"]
+
+# Tool attribution in files, commit messages and free text. Tool-specific patterns
+# belong in the private terms file (as "re:" lines), not here.
+[[attribution]]
+name = "co-author trailer"
+pattern = '(?i)^\s*co-authored-by\s*:'
+
+[[attribution]]
+name = "session trailer"
+pattern = '(?i)^\s*[A-Za-z0-9][A-Za-z0-9-]*-session:[ \t]*\S'
+
+[[attribution]]
+name = "generated-by line with a link"
+pattern = '(?i)^\W{0,4}generated\s+(with|by)\b.*\[[^\]]*\]\([^)]*\)'
+
+[[attribution]]
+name = "generated-by line"
+pattern = '(?i)^\W{0,4}generated\s+(with|by)\s+(an?\s+)?(ai|llm)(\s+assistant)?\W*$'
+
+[[attribution]]
+name = "robot emoji"
+pattern = '\U0001F916'
+
+# Rule id -> path globs that skip that rule. Empty on purpose; for future fixtures.
+[exempt]
