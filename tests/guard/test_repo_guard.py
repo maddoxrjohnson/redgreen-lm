@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import types
 import zlib
 from pathlib import Path
 
@@ -126,9 +127,10 @@ def assert_rejected(proc: subprocess.CompletedProcess[str], rule: str) -> None:
     assert f"{rule}: " in output(proc), output(proc)
 
 
-def load_guard_module():
+def load_guard_module() -> types.ModuleType:
     spec = importlib.util.spec_from_file_location("repo_guard_under_test", GUARD)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -389,7 +391,8 @@ def test_overlapping_terms_fully_masked(repo: Repo, tmp_path: Path) -> None:
     repo.git("add", "-f", "--", path)
     proc = repo.guard("staged")
     assert_rejected(proc, "private-term")
-    assert "green" not in output(proc) and "draft" not in output(proc), output(proc)
+    assert "green" not in output(proc), output(proc)
+    assert "draft" not in output(proc), output(proc)
 
 
 def test_guard_errors_are_masked(terms_repo: Repo) -> None:
@@ -438,7 +441,8 @@ def test_non_noreply_identity_rejected_at_push(repo: Repo, tmp_path: Path) -> No
     repo.git("config", "user.email", IDENTITY_EMAIL)
     proc = repo.git("push", "origin", "main", check=False)
     assert_rejected(proc, "identity")
-    assert "author" in output(proc) and "committer" in output(proc)
+    assert "author" in output(proc)
+    assert "committer" in output(proc)
 
 
 def test_private_term_in_author_name_rejected(terms_repo: Repo) -> None:
@@ -849,7 +853,8 @@ def test_control_characters_in_path_are_escaped(repo: Repo) -> None:
     repo.git("add", "-f", "--", path)
     proc = repo.guard("staged")
     assert_rejected(proc, "prose")
-    assert "\\x0a" in output(proc) and "\\x1b" in output(proc)
+    assert "\\x0a" in output(proc)
+    assert "\\x1b" in output(proc)
     assert "\x1b" not in output(proc)
     assert not any(line.startswith("prose: forged") for line in output(proc).splitlines())
 
@@ -1086,7 +1091,9 @@ def test_follow_tags_push_is_checked(terms_repo: Repo, tmp_path: Path) -> None:
 # ------------------------------------------------------------------ installed copy
 
 
-def run_installed(repo: Repo, cwd: Path, *args: str, stdin: str | None = None):
+def run_installed(
+    repo: Repo, cwd: Path, *args: str, stdin: str | None = None
+) -> subprocess.CompletedProcess[str]:
     installed = repo.git_dir() / "repo-guard" / "guard" / "repo_guard.py"
     return subprocess.run(
         [sys.executable, "-I", str(installed), *args],
@@ -1146,7 +1153,8 @@ def test_install_removes_files_outside_the_install_set(repo: Repo) -> None:
     (installed / "old").mkdir()
     (installed / "old" / "x.py").write_text("x = 1\n", encoding="utf-8")
     assert repo.guard("install").returncode == 0
-    assert not stale.exists() and not (installed / "old").exists()
+    assert not stale.exists()
+    assert not (installed / "old").exists()
     for name in HOOK_NAMES:
         assert os.access(installed / "hooks" / name, os.X_OK)
     assert repo.guard("doctor").returncode == 0

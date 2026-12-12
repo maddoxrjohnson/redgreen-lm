@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -73,7 +74,9 @@ class Repo:
             target.write_text(content, encoding="utf-8")
         return target
 
-    def add_commit(self, files: dict[str, str | bytes], message: str = "feat: add files"):
+    def add_commit(
+        self, files: Mapping[str, str | bytes], message: str = "feat: add files"
+    ) -> subprocess.CompletedProcess[str]:
         """Write files, force-add them and commit through the real hooks."""
         for rel, content in files.items():
             self.write(rel, content)

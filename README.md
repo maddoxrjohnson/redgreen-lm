@@ -1,0 +1,55 @@
+# redgreen-lm
+
+redgreen-lm is a project to build two small specialist LoRA adapters that share one small
+open-weight base model:
+
+- **CI failure diagnosis.** Given the log of a failed CI job, this adapter is meant to name the
+  failure category, the evidence lines, the file most likely at fault and a suggested action.
+- **Mutant-killing tests.** Given a surviving mutant from a mutation-testing run, this adapter is
+  meant to write a test that passes on the original code and fails on the mutant.
+
+## Status
+
+The project is in early development. There are no results, no trained adapters and no released
+packages yet. The repository currently holds the package skeleton and the development tooling.
+
+## Repository layout
+
+```
+src/redgreen_lm/   the Python package
+tests/             the test suite
+tools/guard/       the leak guard and its policy
+tools/hooks/       git hooks that run the leak guard
+```
+
+## Development
+
+Requirements: Python 3.12 or later, [uv](https://docs.astral.sh/uv/) and
+[gitleaks](https://github.com/gitleaks/gitleaks) on your `PATH`.
+
+```sh
+uv sync --locked
+make check
+```
+
+`make` with no target lists the available targets. `make check` runs the linter, the type
+checker, the tests with coverage and the leak guard.
+
+Install the leak-guard git hooks:
+
+```sh
+python3 tools/guard/repo_guard.py install
+```
+
+The hooks run an installed copy of the guard, so run the command again after you pull
+changes to `tools/guard/` or `tools/hooks/`. `python3 tools/guard/repo_guard.py doctor` shows
+whether the installed copy is current.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to contribute and
+[SECURITY.md](SECURITY.md) for how to report a vulnerability.
+
+## Licence
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
