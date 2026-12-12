@@ -10,10 +10,12 @@ import base64
 import importlib.util
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import time
 import tomllib
+import zlib
 from pathlib import Path
 
 import pytest
@@ -35,6 +37,10 @@ ZERO = "0" * 40
 SCISSORS = "# " + "-" * 24 + " >8 " + "-" * 24
 SCISSORS_NOTE = "# Do not modify or remove the line above.\n# Everything below it will be ignored."
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + bytes(range(64))
+GIF_BYTES = (
+    b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00"
+    b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+)
 HOOK_NAMES = ("pre-commit", "pre-merge-commit", "commit-msg", "pre-push")
 
 
@@ -66,6 +72,21 @@ def fake_aws_key() -> str:
 
 def co_author_line() -> str:
     return "Co-authored" + "-by: Someone <" + TEST_EMAIL + ">"
+
+
+def real_png(text: bytes = b"") -> bytes:
+    """A valid 4x4 greyscale PNG, with an optional text chunk holding ``text``."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        crc = struct.pack(">I", zlib.crc32(kind + data))
+        return struct.pack(">I", len(data)) + kind + data + crc
+
+    pixels = b"".join(b"\x00" + bytes(range(row * 4, row * 4 + 4)) for row in range(4))
+    chunks = [chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 0, 0, 0, 0))]
+    if text:
+        chunks.append(chunk(b"tEXt", b"Comment\x00" + text))
+    chunks += [chunk(b"IDAT", zlib.compress(pixels)), chunk(b"IEND", b"")]
+    return b"\x89PNG\r\n\x1a\n" + b"".join(chunks)
 
 
 @pytest.fixture
@@ -171,6 +192,13 @@ def test_gitleaks_default_rules_are_applied(repo: Repo) -> None:
         ("src/pkg/analysis.ipynb", "prose"),
         (".github/workflows/notes.md", "prose"),
         ("configs/server.pem", "forbidden-name"),
+        ("configs/server.ppk", "forbidden-name"),
+        ("configs/prod.tfvars", "forbidden-name"),
+        ("configs/prod.tfstate.backup", "forbidden-name"),
+        ("src/pkg/notes.txt", "prose"),
+        ("src/pkg/paper.tex", "prose"),
+        ("src/pkg/notes.mdown", "prose"),
+        ("tools/report.qmd", "prose"),
     ],
 )
 def test_forbidden_paths_rejected(repo: Repo, path: str, rule: str) -> None:
@@ -181,7 +209,12 @@ def test_forbidden_paths_rejected(repo: Repo, path: str, rule: str) -> None:
 
 @pytest.mark.parametrize(
     "path",
-    ["src/pkg/README.md", ".github/PULL_REQUEST_TEMPLATE.md", ".github/ISSUE_TEMPLATE/bug.md"],
+    [
+        "src/pkg/README.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        ".github/ISSUE_TEMPLATE/bug.md",
+        "fixtures/logs/job.txt",
+    ],
 )
 def test_allowed_prose_passes(repo: Repo, path: str) -> None:
     proc = repo.add_commit({path: "# Title\n"})
@@ -202,27 +235,27 @@ def test_large_file_rejected(repo: Repo) -> None:
 
 
 def test_email_rejected_but_example_domain_passes(repo: Repo) -> None:
-    proc = repo.add_commit({"src/a.txt": "owner: " + fake_email() + "\n"})
+    proc = repo.add_commit({"src/a.cfg": "owner: " + fake_email() + "\n"})
     assert_rejected(proc, "personal-data")
     assert fake_email() not in output(proc)
-    proc = repo.add_commit({"src/a.txt": "owner: " + TEST_EMAIL + "\n"})
+    proc = repo.add_commit({"src/a.cfg": "owner: " + TEST_EMAIL + "\n"})
     assert proc.returncode == 0, output(proc)
 
 
 def test_home_path_rejected(repo: Repo) -> None:
-    proc = repo.add_commit({"src/a.txt": "log: " + fake_home_path() + "\n"})
+    proc = repo.add_commit({"src/a.cfg": "log: " + fake_home_path() + "\n"})
     assert_rejected(proc, "personal-data")
 
 
 def test_private_term_in_content_rejected_without_naming_it(terms_repo: Repo) -> None:
-    proc = terms_repo.add_commit({"src/a.txt": "Project " + PRIVATE_TERM.upper() + "\n"})
+    proc = terms_repo.add_commit({"src/a.cfg": "Project " + PRIVATE_TERM.upper() + "\n"})
     assert_rejected(proc, "private-term")
-    assert "src/a.txt:1: matches private terms line 3" in output(proc)
+    assert "src/a.cfg:1: matches private terms line 3" in output(proc)
     assert PRIVATE_TERM.lower() not in output(proc).lower()
 
 
 def test_private_term_regex_in_content_rejected(terms_repo: Repo) -> None:
-    proc = terms_repo.add_commit({"src/a.txt": "uses the SECCRET-CODENAME build\n"})
+    proc = terms_repo.add_commit({"src/a.cfg": "uses the SECCRET-CODENAME build\n"})
     assert_rejected(proc, "private-term")
     assert "codename" not in output(proc).lower()
 
@@ -249,13 +282,13 @@ def test_env_and_config_terms_are_combined(terms_repo: Repo, tmp_path: Path) -> 
     env_terms = tmp_path / "env-terms.list"
     env_terms.write_text(ENV_ONLY_TERM + "\n", encoding="utf-8")
     env = dict(terms_repo.env, REPO_GUARD_PRIVATE_TERMS=str(env_terms))
-    terms_repo.write("src/a.txt", "about " + PRIVATE_TERM + "\n")
-    terms_repo.git("add", "src/a.txt")
+    terms_repo.write("src/a.cfg", "about " + PRIVATE_TERM + "\n")
+    terms_repo.git("add", "src/a.cfg")
     proc = terms_repo.guard("staged", env=env)
     assert proc.returncode == 1, output(proc)
     assert "private terms line 3" in output(proc)
-    terms_repo.write("src/a.txt", "about " + ENV_ONLY_TERM + "\n")
-    terms_repo.git("add", "src/a.txt")
+    terms_repo.write("src/a.cfg", "about " + ENV_ONLY_TERM + "\n")
+    terms_repo.git("add", "src/a.cfg")
     proc = terms_repo.guard("staged", env=env)
     assert proc.returncode == 1, output(proc)
     assert "private terms (env) line 1" in output(proc)
@@ -266,24 +299,24 @@ def test_env_and_config_terms_are_combined(terms_repo: Repo, tmp_path: Path) -> 
 
 def test_utf16_with_bom_is_scanned(repo: Repo) -> None:
     content = ("owner: " + fake_email() + "\n").encode("utf-16")
-    assert_rejected(repo.add_commit({"src/a.txt": content}), "personal-data")
+    assert_rejected(repo.add_commit({"src/a.cfg": content}), "personal-data")
 
 
 def test_utf16_without_bom_goes_to_gitleaks(repo: Repo) -> None:
     content = ("# charge with " + fake_gitleaks_only_token() + "\n").encode("utf-16-le")
-    proc = repo.add_commit({"src/a.txt": content})
+    proc = repo.add_commit({"src/a.cfg": content})
     assert_rejected(proc, "gitleaks")
     assert fake_gitleaks_only_token() not in output(proc)
 
 
 def test_utf32_is_scanned(repo: Repo) -> None:
     content = ("log " + fake_home_path() + "\n").encode("utf-32-le")
-    assert_rejected(repo.add_commit({"src/a.txt": content}), "personal-data")
+    assert_rejected(repo.add_commit({"src/a.cfg": content}), "personal-data")
 
 
 def test_text_with_leading_nul_rejected_as_binary(repo: Repo) -> None:
     content = b"\x00" + ("owner: " + fake_email() + "\n").encode()
-    assert_rejected(repo.add_commit({"src/a.txt": content}), "binary")
+    assert_rejected(repo.add_commit({"src/a.cfg": content}), "binary")
 
 
 def test_binary_rejected_unless_allowlisted(repo: Repo) -> None:
@@ -297,14 +330,13 @@ def test_binary_rejected_unless_allowlisted(repo: Repo) -> None:
     "bom", [b"\xff\xfe", b"\xfe\xff", b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff"]
 )
 def test_bom_followed_by_ascii_is_rejected(repo: Repo, bom: bytes) -> None:
-    proc = repo.add_commit({"src/a.txt": bom + fake_aws_key_line().encode()})
-    assert proc.returncode != 0, output(proc)
-    assert any(rule in output(proc) for rule in ("secret: ", "binary: ")), output(proc)
+    proc = repo.add_commit({"src/a.cfg": bom + fake_aws_key_line().encode()})
+    assert_rejected(proc, "secret")
 
 
 def test_utf16_text_followed_by_raw_ascii_is_rejected(repo: Repo) -> None:
     content = ("hello world\n" * 350).encode("utf-16-le") + fake_aws_key_line().encode()
-    assert_rejected(repo.add_commit({"src/a.txt": content}), "secret")
+    assert_rejected(repo.add_commit({"src/a.cfg": content}), "secret")
 
 
 @pytest.mark.parametrize(
@@ -316,8 +348,8 @@ def test_utf16_text_followed_by_raw_ascii_is_rejected(repo: Repo) -> None:
     ],
 )
 def test_nul_after_long_prefix_is_still_checked(repo: Repo, tail: bytes) -> None:
-    proc = repo.add_commit({"src/a.txt": b"x" * 9000 + b"\n" + tail + b"\n"})
-    assert proc.returncode != 0, output(proc)
+    proc = repo.add_commit({"src/a.cfg": b"x" * 9000 + b"\n" + tail + b"\n"})
+    assert_rejected(proc, "secret")
 
 
 def test_allowlisted_binary_wide_secret_rejected(repo: Repo) -> None:
@@ -334,7 +366,7 @@ def test_allowlisted_binary_is_scanned_for_secrets(repo: Repo) -> None:
 
 def test_latin1_text_matches_non_ascii_term(terms_repo: Repo) -> None:
     content = ("menu: " + LATIN_TERM + "\n").encode("latin-1")
-    proc = terms_repo.add_commit({"src/a.txt": content})
+    proc = terms_repo.add_commit({"src/a.cfg": content})
     assert_rejected(proc, "private-term")
     assert "private terms line 5" in output(proc)
 
@@ -428,6 +460,10 @@ def test_private_term_in_author_name_rejected(terms_repo: Repo) -> None:
         ("feat: x\n\nGenerated " + "by AI\n", "attribution"),
         ("feat: x for " + PRIVATE_TERM + "\n", "private-term"),
         ("feat: x\n\nkey " + fake_github_token() + "\n", "secret"),
+        ("feat: x\n\nGenerated" + "-by: some tool\n", "attribution"),
+        ("feat: x\n\nAssisted" + "-by: some tool\n", "attribution"),
+        ("feat: x\n\nCo-developed" + "-by: someone\n", "attribution"),
+        ("feat: x\n\nhelped" + "-BY: someone\n", "attribution"),
     ],
 )
 def test_commit_message_rejected(terms_repo: Repo, message: str, rule: str) -> None:
@@ -452,12 +488,17 @@ def test_message_comment_lines_are_checked(terms_repo: Repo, tmp_path: Path) -> 
     assert terms_repo.guard("message", str(msg)).returncode == 1
 
 
-def test_verbose_commit_diff_below_scissors_is_ignored(repo: Repo, tmp_path: Path) -> None:
+def test_verbose_commit_diff_below_scissors_is_checked(repo: Repo, tmp_path: Path) -> None:
     msg = tmp_path / "msg.txt"
     diff = "diff --git a/src/a.py b/src/a.py\n-TOKEN_VALUE = " + fake_github_token() + "\n"
     msg.write_text("feat: x\n" + SCISSORS + "\n" + SCISSORS_NOTE + "\n" + diff, encoding="utf-8")
     proc = repo.guard("message", str(msg))
-    assert proc.returncode == 0, output(proc)
+    assert_rejected(proc, "secret")
+    assert "checked as message text" in output(proc)
+    msg.write_text("feat: x\n\nkey " + fake_github_token() + "\n", encoding="utf-8")
+    proc = repo.guard("message", str(msg))
+    assert_rejected(proc, "secret")
+    assert "checked as message text" not in output(proc)
 
 
 def test_scissors_in_dash_m_message_is_scanned(repo: Repo) -> None:
@@ -476,7 +517,7 @@ def test_message_with_hash_line_via_dash_m_is_rejected(terms_repo: Repo) -> None
 def test_merge_commit_is_checked(repo: Repo) -> None:
     assert repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
     repo.git("checkout", "-q", "-b", "feature")
-    commit_unchecked(repo, {"src/b.txt": "owner " + fake_email() + "\n"})
+    commit_unchecked(repo, {"src/b.cfg": "owner " + fake_email() + "\n"})
     repo.git("checkout", "-q", "main")
     proc = repo.git("merge", "--no-ff", "-m", "Merge feature", "feature", check=False)
     assert_rejected(proc, "personal-data")
@@ -487,7 +528,7 @@ def test_merge_commit_is_checked(repo: Repo) -> None:
 
 def test_no_verify_commit_rejected_at_push(repo: Repo, tmp_path: Path) -> None:
     add_remote(repo, tmp_path)
-    commit_unchecked(repo, {"src/a.txt": "owner: " + fake_email() + "\n"})
+    commit_unchecked(repo, {"src/a.cfg": "owner: " + fake_email() + "\n"})
     assert_rejected(repo.git("push", "origin", "main", check=False), "personal-data")
 
 
@@ -508,13 +549,13 @@ def test_new_branch_is_scanned(repo: Repo, tmp_path: Path) -> None:
     assert repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
     assert repo.git("push", "-q", "origin", "main", check=False).returncode == 0
     repo.git("checkout", "-q", "-b", "feature")
-    commit_unchecked(repo, {"src/b.txt": "log " + fake_home_path() + "\n"})
+    commit_unchecked(repo, {"src/b.cfg": "log " + fake_home_path() + "\n"})
     assert_rejected(repo.git("push", "origin", "feature", check=False), "personal-data")
 
 
 def test_stale_remote_tracking_refs_are_not_trusted(repo: Repo, tmp_path: Path) -> None:
     add_remote(repo, tmp_path, "private.git")
-    commit_unchecked(repo, {"src/a.txt": "owner " + fake_email() + "\n"})
+    commit_unchecked(repo, {"src/a.cfg": "owner " + fake_email() + "\n"})
     assert repo.git("push", "-q", "--no-verify", "origin", "main", check=False).returncode == 0
     public = tmp_path / "public.git"
     subprocess.run(["git", "init", "-q", "--bare", str(public)], env=repo.env, check=True)
@@ -551,7 +592,7 @@ def test_deleting_remote_branch_passes(repo: Repo, tmp_path: Path) -> None:
 
 def test_push_command_reads_ref_lines(repo: Repo, tmp_path: Path) -> None:
     add_remote(repo, tmp_path)
-    commit_unchecked(repo, {"src/a.txt": "owner " + fake_email() + "\n"})
+    commit_unchecked(repo, {"src/a.cfg": "owner " + fake_email() + "\n"})
     head = repo.git("rev-parse", "HEAD").stdout.strip()
     proc = repo.guard("push", "origin", stdin=f"refs/heads/main {head} refs/heads/main {ZERO}\n")
     assert proc.returncode == 1, output(proc)
@@ -592,6 +633,7 @@ def test_nested_tag_messages_and_taggers_checked(terms_repo: Repo, tmp_path: Pat
         "password = " + '"' + "correcthorse" + "batterystaple" + '"',
         "api_key = " + '"' + "a8F3kL9mQ2" + "xV7pR4tY6w" + '"',
         "password: " + "'" + "Zq7" + "Lm2Vx9Rt4Kp8" + "'",
+        "PuT" + "TY-User-Key-File-3: ssh-ed25519",
     ],
 )
 def test_text_mode_rejects(terms_repo: Repo, text: str) -> None:
@@ -629,7 +671,7 @@ def test_history_range_and_tree(repo: Repo) -> None:
     assert repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
     for args in (["history"], ["tree"], ["range", "HEAD"]):
         assert repo.guard(*args).returncode == 0, args
-    commit_unchecked(repo, {"src/b.txt": "owner " + fake_email() + "\n"})
+    commit_unchecked(repo, {"src/b.cfg": "owner " + fake_email() + "\n"})
     for args in (["history"], ["tree"], ["range", "HEAD~1..HEAD"]):
         assert repo.guard(*args).returncode == 1, args
 
@@ -695,6 +737,419 @@ def _install_files() -> list[str]:
 def test_hooks_are_executable() -> None:
     for name in HOOK_NAMES:
         assert (HOOKS / name).stat().st_mode & 0o777 == 0o755
+
+
+# ------------------------------------------------------------- gitleaks coverage
+
+
+# A tar archive is recognised by this marker at byte 257 of a file; scan files start
+# with one extra line, so the marker sits at offset 256 of the text.
+TAR_MARKED_TEXT = "x" * 256 + "ustar"
+
+
+@pytest.mark.parametrize(
+    "prefix", ["%PDF-1.4", "MZ", "{\\rtf1", "%!PS", "BZh91", "MSCF", "PK\x03\x04"]
+)
+def test_text_starting_with_a_format_marker_is_still_scanned(repo: Repo, prefix: str) -> None:
+    token = fake_gitleaks_only_token()
+    proc = repo.guard("text", stdin=prefix + "\ncharge " + token + "\n")
+    assert_rejected(proc, "gitleaks")
+    assert "text:2: gitleaks rule" in output(proc)
+    assert "unscannable" not in output(proc)
+    assert token not in output(proc)
+
+
+def test_text_gitleaks_skips_is_unscannable(repo: Repo) -> None:
+    token = fake_gitleaks_only_token()
+    proc = repo.guard("text", stdin=TAR_MARKED_TEXT + "\ncharge " + token + "\n")
+    assert_rejected(proc, "unscannable")
+    assert token not in output(proc)
+
+
+def test_format_marked_file_is_scanned_at_commit(repo: Repo) -> None:
+    proc = repo.add_commit({"src/billing.rtf": "{\\rtf1\ncharge " + fake_gitleaks_only_token()})
+    assert_rejected(proc, "gitleaks")
+    assert "src/billing.rtf:2: gitleaks rule" in output(proc)
+
+
+def test_unscannable_file_blocks_commit(repo: Repo) -> None:
+    content = TAR_MARKED_TEXT + "\ncharge " + fake_gitleaks_only_token()
+    proc = repo.add_commit({"src/billing.py": content})
+    assert_rejected(proc, "unscannable")
+    assert "src/billing.py" in output(proc)
+
+
+@pytest.mark.parametrize("name", ["MZ", "%!PS Dev", "PK Dev"])
+def test_name_starting_with_a_format_marker_is_accepted(repo: Repo, name: str) -> None:
+    repo.git("config", "user.name", name)
+    proc = repo.add_commit({"src/a.py": "x = 1\n"})
+    assert proc.returncode == 0, output(proc)
+
+
+def test_gitleaks_line_numbers_and_empty_text(repo: Repo) -> None:
+    proc = repo.guard("text", stdin="a\nb\ncharge " + fake_gitleaks_only_token() + "\n")
+    assert_rejected(proc, "gitleaks")
+    assert "text:3: gitleaks rule" in output(proc)
+    assert repo.guard("text", stdin="").returncode == 0
+
+
+def test_real_png_passes(repo: Repo) -> None:
+    proc = repo.add_commit({"src/logo.png": real_png(), "src/anim.gif": GIF_BYTES})
+    assert proc.returncode == 0, output(proc)
+
+
+@pytest.mark.parametrize(
+    ("payload", "rule"),
+    [
+        ("owner " + fake_email(), "personal-data"),
+        ("log " + fake_home_path(), "personal-data"),
+        ("for " + PRIVATE_TERM, "private-term"),
+        ("charge " + fake_gitleaks_only_token() + "\n", "gitleaks"),
+    ],
+)
+def test_allowlisted_binary_gets_every_content_rule(
+    terms_repo: Repo, payload: str, rule: str
+) -> None:
+    proc = terms_repo.add_commit({"src/logo.png": real_png(payload.encode())})
+    assert_rejected(proc, rule)
+    assert PRIVATE_TERM not in output(proc)
+
+
+def test_invalid_utf8_byte_does_not_hide_utf8_term(terms_repo: Repo) -> None:
+    content = ("menu: " + LATIN_TERM + "\n").encode("utf-8") + b"\xff\n"
+    proc = terms_repo.add_commit({"src/a.cfg": content})
+    assert_rejected(proc, "private-term")
+
+
+# ------------------------------------------------------------------------- names
+
+
+@pytest.mark.parametrize(
+    ("name", "rule"),
+    [
+        (fake_email() + ".py", "personal-data"),
+        (fake_aws_key() + ".py", "secret"),
+        (fake_gitleaks_only_token(), "gitleaks"),
+    ],
+)
+def test_secret_shaped_path_is_rejected_and_never_printed(repo: Repo, name: str, rule: str) -> None:
+    path = "src/" + name
+    repo.write(path, "x\n")
+    repo.git("add", "-f", "--", path)
+    proc = repo.guard("staged")
+    assert_rejected(proc, rule)
+    assert name.removesuffix(".py") not in output(proc)
+    if rule == "gitleaks":
+        assert "<hidden path, " in output(proc)
+
+
+def test_control_characters_in_path_are_escaped(repo: Repo) -> None:
+    path = "src/a\nprose: forged\x1b[2J.txt"
+    repo.write(path, "x\n")
+    repo.git("add", "-f", "--", path)
+    proc = repo.guard("staged")
+    assert_rejected(proc, "prose")
+    assert "\\x0a" in output(proc) and "\\x1b" in output(proc)
+    assert "\x1b" not in output(proc)
+    assert not any(line.startswith("prose: forged") for line in output(proc).splitlines())
+
+
+@pytest.mark.parametrize(
+    ("ref", "value", "rule"),
+    [
+        ("refs/heads/" + fake_email(), fake_email(), "personal-data"),
+        (
+            "refs/heads/feature/" + fake_gitleaks_only_token(),
+            fake_gitleaks_only_token(),
+            "gitleaks",
+        ),
+    ],
+)
+def test_secret_shaped_ref_name_is_rejected_and_never_printed(
+    repo: Repo, tmp_path: Path, ref: str, value: str, rule: str
+) -> None:
+    add_remote(repo, tmp_path)
+    assert repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
+    proc = repo.git("push", "origin", f"HEAD:{ref}", check=False)
+    assert_rejected(proc, rule)
+    assert value not in output(proc)
+
+
+def test_home_path_in_ref_name_is_rejected_and_masked(repo: Repo, tmp_path: Path) -> None:
+    add_remote(repo, tmp_path)
+    assert repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
+    proc = repo.git("push", "origin", "HEAD:refs/heads/fix" + fake_home_path(), check=False)
+    assert_rejected(proc, "personal-data")
+    assert "alice" not in output(proc)
+
+
+@pytest.mark.parametrize(
+    ("name", "rule"),
+    [
+        (fake_email(), "personal-data"),
+        ("Dev " + fake_home_path(), "personal-data"),
+        ("Dev " + fake_aws_key(), "secret"),
+        ("Dev " + fake_gitleaks_only_token(), "gitleaks"),
+    ],
+)
+def test_identity_name_is_checked(repo: Repo, name: str, rule: str) -> None:
+    repo.git("config", "user.name", name)
+    proc = repo.add_commit({"src/a.py": "x = 1\n"})
+    assert_rejected(proc, rule)
+    assert "staged author" in output(proc)
+    assert name.removeprefix("Dev ") not in output(proc)
+
+
+# --------------------------------------------------------------- object headers
+
+
+def craft_commit(repo: Repo, extra_headers: str) -> str:
+    """Write a commit object on top of HEAD with extra raw header lines; return its id."""
+    head = repo.git("rev-parse", "HEAD").stdout.strip()
+    tree = repo.git("rev-parse", "HEAD^{tree}").stdout.strip()
+    ident = f"Guard Tester <{IDENTITY_EMAIL}> 1700000000 +0000"
+    raw = (
+        f"tree {tree}\nparent {head}\nauthor {ident}\ncommitter {ident}\n"
+        f"{extra_headers}\nfeat: crafted\n"
+    )
+    proc = repo.run(["git", "hash-object", "-t", "commit", "-w", "--literally", "--stdin"], raw)
+    assert proc.returncode == 0, output(proc)
+    return proc.stdout.strip()
+
+
+def push_line(oid: str, ref: str = "refs/heads/main") -> str:
+    return f"{ref} {oid} {ref} {ZERO}\n"
+
+
+ARMOUR_BEGIN = "-----BEGIN SSH SIGNATURE-----"
+ARMOUR_END = "-----END SSH SIGNATURE-----"
+GOOD_SIGNATURE = (
+    f"gpgsig {ARMOUR_BEGIN}\n " + "U1NIU0lH" * 8 + "\n \n " + "QUJD" * 5 + "=\n =QUJD\n"
+    f" {ARMOUR_END}\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("headers", "passes"),
+    [
+        ("", True),
+        (GOOD_SIGNATURE, True),
+        ("encoding ISO-8859-1\n", True),
+        ("mergetag object " + "1" * 40 + "\n type commit\n tag v1\n", False),
+        ("encoding see " + fake_email() + "\n", False),
+        (f"gpgsig {ARMOUR_BEGIN}\n owner " + fake_email() + f"\n {ARMOUR_END}\n", False),
+        (f"gpgsig {ARMOUR_BEGIN}\n QUJD\n", False),
+        ("note owner " + fake_email() + "\n", False),
+        ("X-Note hello\n", False),
+    ],
+)
+def test_commit_headers_are_allowlisted(repo: Repo, headers: str, passes: bool) -> None:
+    assert repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
+    proc = repo.guard("push", "origin", stdin=push_line(craft_commit(repo, headers)))
+    if passes:
+        assert proc.returncode == 0, output(proc)
+    else:
+        assert_rejected(proc, "object-header")
+        assert fake_email() not in output(proc)
+
+
+def test_unprintable_and_private_header_names_are_not_printed(terms_repo: Repo) -> None:
+    assert terms_repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
+    oid = craft_commit(terms_repo, PRIVATE_TERM + " x\nX-" + PRIVATE_TERM + " y\n")
+    proc = terms_repo.guard("push", "origin", stdin=push_line(oid))
+    assert_rejected(proc, "object-header")
+    assert "(unprintable name)" in output(proc)
+    assert PRIVATE_TERM.lower() not in output(proc).lower()
+
+
+def test_tag_name_header_is_checked(terms_repo: Repo, tmp_path: Path) -> None:
+    add_remote(terms_repo, tmp_path)
+    assert terms_repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
+    terms_repo.git("tag", "-a", f"rel-{PRIVATE_TERM}", "-m", "release")
+    proc = terms_repo.git(
+        "push", "origin", f"refs/tags/rel-{PRIVATE_TERM}:refs/tags/v1", check=False
+    )
+    assert_rejected(proc, "private-term")
+    assert PRIVATE_TERM.lower() not in output(proc).lower()
+
+
+def test_malformed_tag_target_is_not_printed(repo: Repo) -> None:
+    assert repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
+    head = repo.git("rev-parse", "HEAD").stdout.strip()
+    ident = f"Guard Tester <{IDENTITY_EMAIL}> 1700000000 +0000"
+    raw = f"object {head}\n key {fake_aws_key()}\ntype commit\ntag v1\ntagger {ident}\n\nrelease\n"
+    proc = repo.run(["git", "hash-object", "-t", "tag", "-w", "--literally", "--stdin"], raw)
+    tag = proc.stdout.strip()
+    proc = repo.guard("push", "origin", stdin=push_line(tag, "refs/tags/v1"))
+    assert proc.returncode != 0, output(proc)
+    assert fake_aws_key() not in output(proc)
+
+
+def test_tag_headers_are_allowlisted(repo: Repo) -> None:
+    assert repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
+    head = repo.git("rev-parse", "HEAD").stdout.strip()
+    ident = f"Guard Tester <{IDENTITY_EMAIL}> 1700000000 +0000"
+    raw = f"object {head}\ntype commit\ntag v1\ntagger {ident}\nextra x\n\nrelease\n"
+    proc = repo.run(["git", "hash-object", "-t", "tag", "-w", "--literally", "--stdin"], raw)
+    oid = proc.stdout.strip()
+    proc = repo.guard("push", "origin", stdin=push_line(oid, "refs/tags/v1"))
+    assert_rejected(proc, "object-header")
+
+
+# ------------------------------------------------------------- personal data forms
+
+
+@pytest.mark.parametrize(
+    ("text", "passes"),
+    [
+        ("\\\\wsl.localhost\\Ubuntu\\" + "home" + "\\alice\\run.log", False),
+        ("\\\\wsl$\\Ubuntu\\" + "home" + "\\alice", False),
+        ('{"log": "\\/' + "home" + '\\/alice\\/run.log"}', False),
+        ('{"log": "\\/' + "Users" + '\\/alice"}', False),
+        ('{"log": "\\/' + "home" + '\\/runner\\/work"}', True),
+        ("\\\\wsl$\\Ubuntu\\" + "home" + "\\runner\\work", True),
+    ],
+)
+def test_escaped_and_backslash_home_paths(repo: Repo, text: str, passes: bool) -> None:
+    proc = repo.guard("text", stdin=text + "\n")
+    if passes:
+        assert proc.returncode == 0, output(proc)
+    else:
+        assert_rejected(proc, "personal-data")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        ("s" + "k-") * 66_667,
+        "s" + "k-" + "a" * 200_000,
+        "Generated by " + "[x]" * 66_667,
+        "Generated by " + "[" * 200_000,
+        "\\" * 200_000 + "home",
+    ],
+)
+def test_patterns_are_linear_on_long_lines(line: str) -> None:
+    guard = load_guard_module()
+    scanner = guard.Scanner(guard.load_policy(), ())
+    start = time.monotonic()
+    scanner.check_text(line)
+    assert time.monotonic() - start < 2.0
+
+
+# ------------------------------------------------------------------- push shapes
+
+
+def test_local_ref_expression_with_spaces_is_accepted(repo: Repo) -> None:
+    assert repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
+    head = repo.git("rev-parse", "HEAD").stdout.strip()
+    stdin = f"main@{{1 minute ago}} {head} refs/heads/main {ZERO}\n"
+    proc = repo.guard("push", "origin", stdin=stdin)
+    assert proc.returncode == 0, output(proc)
+
+
+def test_force_push_scans_the_new_history(repo: Repo, tmp_path: Path) -> None:
+    add_remote(repo, tmp_path)
+    assert repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
+    assert repo.add_commit({"src/b.py": "y = 1\n"}).returncode == 0
+    assert repo.git("push", "-q", "origin", "main", check=False).returncode == 0
+    repo.git("reset", "-q", "--hard", "HEAD~1")
+    commit_unchecked(repo, {"src/a.cfg": "owner " + fake_email() + "\n"})
+    proc = repo.git("push", "--force", "origin", "main", check=False)
+    assert_rejected(proc, "personal-data")
+
+
+def test_push_creating_and_updating_refs(repo: Repo, tmp_path: Path) -> None:
+    add_remote(repo, tmp_path)
+    assert repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
+    assert repo.git("push", "-q", "origin", "main", check=False).returncode == 0
+    repo.git("branch", "feature")
+    commit_unchecked(repo, {"src/a.cfg": "owner " + fake_email() + "\n"})
+    assert_rejected(repo.git("push", "origin", "main", "feature", check=False), "personal-data")
+    repo.git("reset", "-q", "--hard", "origin/main")
+    assert repo.add_commit({"src/b.py": "y = 1\n"}).returncode == 0
+    repo.git("checkout", "-q", "-b", "other")
+    commit_unchecked(repo, {"src/b.cfg": "log " + fake_home_path() + "\n"})
+    repo.git("checkout", "-q", "main")
+    assert_rejected(repo.git("push", "origin", "main", "other", check=False), "personal-data")
+
+
+def test_follow_tags_push_is_checked(terms_repo: Repo, tmp_path: Path) -> None:
+    add_remote(terms_repo, tmp_path)
+    assert terms_repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
+    assert terms_repo.git("push", "-q", "origin", "main", check=False).returncode == 0
+    assert terms_repo.add_commit({"src/b.py": "y = 1\n"}).returncode == 0
+    terms_repo.git("tag", "-a", "v1", "-m", "release for " + PRIVATE_TERM)
+    proc = terms_repo.git("push", "--follow-tags", "origin", "main", check=False)
+    assert_rejected(proc, "private-term")
+
+
+# ------------------------------------------------------------------ installed copy
+
+
+def run_installed(repo: Repo, cwd: Path, *args: str, stdin: str | None = None):
+    installed = repo.git_dir() / "repo-guard" / "guard" / "repo_guard.py"
+    return subprocess.run(
+        [sys.executable, "-I", str(installed), *args],
+        cwd=cwd,
+        env=repo.env,
+        input=stdin,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_installed_copy_reads_owning_repository_terms(
+    terms_repo: Repo, terms_file: Path, tmp_path: Path
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    other = make_repo(tmp_path, "other", install=False)
+    for cwd in (elsewhere, other.path):
+        proc = run_installed(terms_repo, cwd, "text", stdin="about " + PRIVATE_TERM + "\n")
+        assert_rejected(proc, "private-term")
+        assert PRIVATE_TERM.lower() not in output(proc).lower()
+    checkout = subprocess.run(
+        [sys.executable, "-I", str(GUARD), "text"],
+        cwd=elsewhere,
+        env=terms_repo.env,
+        input="about " + PRIVATE_TERM + "\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert checkout.returncode == 0, output(checkout)
+    terms_file.rename(tmp_path / "moved.list")
+    proc = run_installed(terms_repo, elsewhere, "text", stdin="hello\n")
+    assert proc.returncode == 2, output(proc)
+
+
+def test_doctor_from_installed_copy_needs_a_reference(repo: Repo) -> None:
+    proc = run_installed(repo, repo.path, "doctor")
+    assert proc.returncode == 1, output(proc)
+    assert "no reference copy" in output(proc)
+
+
+def test_install_validates_terms_before_changing_anything(repo: Repo, tmp_path: Path) -> None:
+    policy = repo.git_dir() / "repo-guard" / "guard" / "policy.toml"
+    policy.write_text(policy.read_text(encoding="utf-8") + "\n# local edit\n", encoding="utf-8")
+    proc = repo.guard("install", "--private-terms", str(tmp_path / "missing.list"))
+    assert proc.returncode == 2, output(proc)
+    assert "# local edit" in policy.read_text(encoding="utf-8")
+    assert repo.git("config", "--get", "guard.privateTermsFile", check=False).returncode == 1
+
+
+def test_install_removes_files_outside_the_install_set(repo: Repo) -> None:
+    installed = repo.git_dir() / "repo-guard"
+    stale = installed / "hooks" / "post-checkout"
+    stale.write_text("#!/bin/sh\n", encoding="utf-8")
+    (installed / "old").mkdir()
+    (installed / "old" / "x.py").write_text("x = 1\n", encoding="utf-8")
+    assert repo.guard("install").returncode == 0
+    assert not stale.exists() and not (installed / "old").exists()
+    for name in HOOK_NAMES:
+        assert os.access(installed / "hooks" / name, os.X_OK)
+    assert repo.guard("doctor").returncode == 0
 
 
 # ------------------------------------------------------------------------ .gitignore

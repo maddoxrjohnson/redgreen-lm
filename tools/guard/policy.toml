@@ -48,7 +48,31 @@ dot_allow_top_level = [".github"]
 
 # Prose files are allowed only at the places listed below (plus top-level allowlisted
 # files, docs_allow entries and README.md in any directory).
-prose_suffixes = [".md", ".mdx", ".rst", ".markdown", ".adoc", ".org", ".ipynb"]
+prose_suffixes = [
+    ".md",
+    ".mdx",
+    ".rst",
+    ".markdown",
+    ".adoc",
+    ".org",
+    ".ipynb",
+    ".txt",
+    ".mdown",
+    ".mkd",
+    ".mkdn",
+    ".mdwn",
+    ".textile",
+    ".rdoc",
+    ".asciidoc",
+    ".asc",
+    ".pod",
+    ".wiki",
+    ".mediawiki",
+    ".creole",
+    ".qmd",
+    ".rmd",
+    ".tex",
+]
 prose_allow_globs = [
     ".github/PULL_REQUEST_TEMPLATE.md",
     ".github/ISSUE_TEMPLATE/**",
@@ -72,6 +96,9 @@ forbidden_name_globs = [
     "credentials*.json",
     "service-account*.json",
     "*.tfstate",
+    "*.tfstate.*",
+    "*.tfvars",
+    "*.ppk",
 ]
 
 # Paths allowed to exceed max_file_bytes.
@@ -79,7 +106,7 @@ large_file_allow_globs = ["uv.lock"]
 
 # A blob with a NUL byte anywhere that is not plausible UTF-16/UTF-32 text is binary.
 # Binary files are rejected unless their path matches one of these (case-insensitive);
-# allowed binaries are still checked with the built-in secret patterns.
+# allowed binaries still get every content rule and gitleaks on their NUL-free views.
 binary_allow_globs = ["*.png", "*.gif"]
 
 [limits]
@@ -104,7 +131,7 @@ pattern = '\bgithub_pat_[A-Za-z0-9_]{22,}'
 
 [[secret]]
 name = "sk-prefixed API key"
-pattern = '\bsk-(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}'
+pattern = '\bsk-(?=[A-Za-z0-9_-]{0,255}[0-9])[A-Za-z0-9_-]{20,}'
 
 [[secret]]
 name = "Hugging Face token"
@@ -117,6 +144,10 @@ pattern = '\bAIza[0-9A-Za-z_-]{35}'
 [[secret]]
 name = "Slack token"
 pattern = '\bxox[abposr]-[A-Za-z0-9-]{10,}'
+
+[[secret]]
+name = "PuTTY private key"
+pattern = 'PuTTY-User-Key-File-[0-9]+:'
 
 [[secret]]
 name = "credential assignment"
@@ -138,13 +169,19 @@ identity_email_allow = [
     '^[A-Za-z0-9-]+(\[bot\])?@users\.noreply\.github\.com$',
     '^noreply@github\.com$',
 ]
+# Backslash forms (as in UNC paths) and JSON-escaped forms are matched too; a match is
+# normalised (escaping dropped, backslashes turned into slashes) before home_path_allow.
+# The lookbehind keeps the backslash form linear on long runs of backslashes.
 home_path_patterns = [
     '/home/[A-Za-z0-9._-]+',
     '/Users/[A-Za-z0-9._-]+',
+    '(?<!\\)\\+home\\+[A-Za-z0-9._-]+',
+    '\\/home\\/[A-Za-z0-9._-]+',
+    '\\/Users\\/[A-Za-z0-9._-]+',
     '(?i)\b[A-Z]:\\+Users\\+[A-Za-z0-9._-]+',
     '(?i)/mnt/[a-z]/Users/[A-Za-z0-9._-]+',
 ]
-# A home path is allowed when it (with a trailing "/") starts with one of these.
+# A home path is allowed when it (normalised, with a trailing "/") starts with one of these.
 home_path_allow = ["/home/runner/", "/home/user/", "/home/sandbox/", "/home/nonroot/"]
 
 # Tool attribution in files, commit messages and free text. Tool-specific patterns
@@ -159,11 +196,15 @@ pattern = '(?i)^\s*[A-Za-z0-9][A-Za-z0-9-]*-session:[ \t]*\S'
 
 [[attribution]]
 name = "generated-by line with a link"
-pattern = '(?i)^\W{0,4}generated\s+(with|by)\b.*\[[^\]]*\]\([^)]*\)'
+pattern = '(?i)^\W{0,4}generated\s+(with|by)\b.*\]\('
 
 [[attribution]]
 name = "generated-by line"
 pattern = '(?i)^\W{0,4}generated\s+(with|by)\s+(an?\s+)?(ai|llm)(\s+assistant)?\W*$'
+
+[[attribution]]
+name = "generated-by trailer"
+pattern = '(?i)^\s*(generated|assisted|ai-assisted|co-developed|helped|drafted|written|created|produced)-by\s*:'
 
 [[attribution]]
 name = "robot emoji"

@@ -21,11 +21,13 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
+import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,14 +47,21 @@ INSTALL_FILES = (
     *(f"hooks/{name}" for name in HOOK_NAMES),
 )
 INSTALL_DIR_NAME = "repo-guard"
+# The git directory that owns this script when it runs as an installed copy, else None.
+OWNER_GIT_DIR = (
+    GUARD_DIR.parent.parent
+    if GUARD_DIR.name == "guard" and GUARD_DIR.parent.name == INSTALL_DIR_NAME
+    else None
+)
 REFERENCE_BRANCH = "refs/heads/main"
 SCISSORS_LINE = "# ------------------------ >8 ------------------------"
-SCISSORS_NOTE = "# Do not modify or remove the line above."
 
 TERMS_ENV = "REPO_GUARD_PRIVATE_TERMS"
 GITLEAKS_ENV_SCRUB = ("GITLEAKS_CONFIG", "GITLEAKS_CONFIG_TOML")
 # Exit code requested from gitleaks when it finds leaks; any other non-zero code is an error.
 GITLEAKS_LEAK_EXIT = 42
+# Rule id of the per-run canary that proves gitleaks scanned a file.
+GITLEAKS_CANARY_RULE = "repo-guard-canary"
 MAX_TAG_DEPTH = 32
 
 MODE_SYMLINK = "120000"
@@ -61,6 +70,13 @@ REGULAR_MODES = ("100644", "100755")
 OID_RE = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 ZERO_OID_RE = re.compile(r"0{40}(0{24})?")
 IDENT_RE = re.compile(r"(?P<name>.*?) ?<(?P<email>[^<>]*)>(?: .*)?")
+COMMIT_HEADERS = ("tree", "parent", "author", "committer", "encoding", "gpgsig", "gpgsig-sha256")
+TAG_HEADERS = ("object", "type", "tag", "tagger")
+SIGNATURE_HEADERS = ("gpgsig", "gpgsig-sha256")
+HEADER_NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+ENCODING_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
+ARMOUR_BEGIN_RE = re.compile(r"-----BEGIN (?P<label>[A-Z0-9][A-Z0-9 ]{0,40})-----")
+ARMOUR_BODY_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}|=[A-Za-z0-9+/]{4}")
 
 RULE_IDS = (
     "top-level",
@@ -79,6 +95,8 @@ RULE_IDS = (
     "attribution",
     "identity",
     "ref-target",
+    "unscannable",
+    "object-header",
 )
 
 
@@ -215,6 +233,19 @@ def decode_text(data: bytes) -> str:
         return data.decode("latin-1")
 
 
+def text_views(data: bytes) -> tuple[str, ...]:
+    """Return the views of NUL-free text to scan.
+
+    Strict UTF-8 (BOM stripped) gives one view. Otherwise both the UTF-8 view with
+    replacement characters and the latin-1 view are returned, so a single invalid byte
+    cannot hide UTF-8 text from the rules.
+    """
+    try:
+        return (data.decode("utf-8-sig"),)
+    except UnicodeDecodeError:
+        return data.decode("utf-8-sig", "replace"), data.decode("latin-1")
+
+
 def _looks_like_text(text: str, mostly_ascii: bool) -> bool:
     sample = text[:4096]
     if not sample or "\0" in sample:
@@ -234,21 +265,22 @@ def nul_free_views(data: bytes) -> tuple[str, ...]:
 def decode_blob(data: bytes) -> tuple[str, ...] | None:
     """Return the text views of a blob to scan, or None if it is binary.
 
-    The decision is made on the whole blob. Without any NUL byte the blob is text:
-    one view, UTF-8 (strict) with a latin-1 fallback. With a NUL byte anywhere, the
-    blob is text only if it decodes as plausible UTF-32/UTF-16 (by byte-order mark or
-    NUL pattern); it then yields the wide decoding and the NUL-stripped latin-1 view,
-    and both get every content rule. Otherwise it is binary (None).
+    The decision is made on the whole blob. Without any NUL byte the blob is text,
+    with the views of ``text_views``. With a NUL byte anywhere, the blob is text only
+    if it decodes as plausible UTF-32/UTF-16 (by byte-order mark or NUL pattern); it
+    then yields the wide decoding and the NUL-stripped latin-1 view, and both get every
+    content rule. Otherwise it is binary (None).
 
     Invariant: every tracked blob has every NUL-free rendering of its bytes scanned by
-    at least the built-in secret patterns (binaries via ``nul_free_views``).
+    at least the built-in secret patterns (binaries via ``nul_free_views``; allowlisted
+    binaries get every content rule and gitleaks on those views).
     """
     if data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
         candidates: tuple[str, ...] = ("utf-32",)
     elif data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
         candidates = ("utf-16",)
     elif b"\0" not in data:
-        return (decode_text(data),)
+        return text_views(data)
     else:
         candidates = ("utf-32-le", "utf-32-be", "utf-16-le", "utf-16-be")
     for encoding in candidates:
@@ -259,7 +291,7 @@ def decode_blob(data: bytes) -> tuple[str, ...] | None:
         if _looks_like_text(text, mostly_ascii=len(candidates) > 1):
             return text, data.replace(b"\0", b"").decode("latin-1")
     if b"\0" not in data:
-        return (decode_text(data),)
+        return text_views(data)
     return None
 
 
@@ -287,15 +319,31 @@ def git(args: list[str], stdin: bytes | None = None) -> bytes:
     return proc.stdout
 
 
-def git_config(key: str, bool_type: bool = False) -> str | None:
-    """Return a git config value, or None when it is not set."""
+def git_config(key: str, bool_type: bool = False, git_dir: Path | None = None) -> str | None:
+    """Return a git config value, or None when it is not set.
+
+    Without ``git_dir`` the current directory's repository (if any) is read.
+    """
     args = ["config", "--type=bool", "--get", key] if bool_type else ["config", "--get", key]
-    proc = git_run(args)
+    proc = git_run(["--git-dir", str(git_dir), *args] if git_dir is not None else args)
     if proc.returncode == 1:
         return None
     if proc.returncode != 0:
         raise GuardError(f"cannot read git config {key}")
     return proc.stdout.decode("utf-8", "replace").strip()
+
+
+def guard_config(key: str, bool_type: bool = False) -> str | None:
+    """Return a guard setting from the current repository, else from the owning one.
+
+    An installed copy also reads the repository it is installed in, so running it
+    from another directory (or outside any repository) keeps that repository's
+    private-terms settings.
+    """
+    value = git_config(key, bool_type)
+    if value is None and OWNER_GIT_DIR is not None:
+        value = git_config(key, bool_type, OWNER_GIT_DIR)
+    return value
 
 
 def decode_path(raw: bytes) -> str:
@@ -382,16 +430,23 @@ def read_objects(oids: Iterable[str]) -> dict[str, bytes]:
     return contents
 
 
-def parse_object(raw: bytes) -> tuple[dict[str, list[str]], str]:
-    """Split a raw commit or tag object into its headers and its message."""
+def parse_object(raw: bytes) -> tuple[dict[str, list[str]], bytes]:
+    """Split a raw commit or tag object into its headers and its message.
+
+    A header value continues on following lines that start with a space; those lines
+    are joined to it with a newline. The message is returned as raw bytes.
+    """
     head, _, body = raw.partition(b"\n\n")
     headers: dict[str, list[str]] = {}
+    values: list[str] | None = None
     for line in decode_text(head).split("\n"):
-        if line.startswith(" "):
+        if line.startswith(" ") and values:
+            values[-1] += "\n" + line[1:]
             continue
         key, _, value = line.partition(" ")
-        headers.setdefault(key, []).append(value)
-    return headers, decode_text(body)
+        values = headers.setdefault(key, [])
+        values.append(value)
+    return headers, body
 
 
 def object_type(oid: str) -> str:
@@ -407,7 +462,7 @@ def commit_exists(oid: str) -> bool:
 def require_oid(value: str, what: str) -> str:
     """Validate a full hexadecimal object id."""
     if not OID_RE.fullmatch(value):
-        raise GuardError(f"malformed {what}: {value!r}")
+        raise GuardError(f"malformed {what}")
     return value
 
 
@@ -455,7 +510,7 @@ def private_terms_sources() -> list[tuple[Path, str]]:
     from_env = os.environ.get(TERMS_ENV)
     if from_env:
         sources.append((Path(from_env).expanduser(), "private terms (env)"))
-    from_config = git_config("guard.privateTermsFile")
+    from_config = guard_config("guard.privateTermsFile")
     if from_config:
         path = Path(from_config).expanduser()
         if not sources or sources[0][0].resolve() != path.resolve():
@@ -479,7 +534,7 @@ def read_private_terms() -> tuple[PrivateTerm, ...] | None:
 
 def load_private_terms(require: bool) -> tuple[PrivateTerm, ...]:
     """Load private terms; fail if they are required or configured but unusable."""
-    required = require or git_config("guard.requirePrivateTerms", bool_type=True) == "true"
+    required = require or guard_config("guard.requirePrivateTerms", bool_type=True) == "true"
     terms = read_private_terms()
     if terms is None:
         if required:
@@ -493,26 +548,49 @@ def load_private_terms(require: bool) -> tuple[PrivateTerm, ...]:
 # ---------------------------------------------------------------------------- gitleaks
 
 
-def run_gitleaks(texts: dict[str, str]) -> list[tuple[str, int, str]]:
-    """Scan texts (keyed by hex id) with gitleaks; return (key, line, gitleaks rule id).
+def gitleaks_config(canary: str) -> str:
+    """Return a gitleaks config: the default rules plus one rule matching the canary."""
+    return (
+        "[extend]\n"
+        "useDefault = true\n\n"
+        "[[rules]]\n"
+        f'id = "{GITLEAKS_CANARY_RULE}"\n'
+        'description = "scan canary"\n'
+        f'regex = "{canary}"\n'
+    )
 
-    Each text is written as UTF-8 to a fresh temporary directory under its hex key,
-    so no scanned content can act as a gitleaks config or ignore file. Gitleaks'
-    own allow comments are ignored and its config environment variables removed.
+
+def run_gitleaks(texts: dict[str, str]) -> tuple[list[tuple[str, int, str]], set[str]]:
+    """Scan texts (keyed by hex id) with gitleaks.
+
+    Returns the findings as (key, line, gitleaks rule id) and the keys gitleaks did
+    not scan. Each text is written as UTF-8 to a fresh temporary directory under its
+    hex key, so no scanned content can act as a gitleaks config or ignore file.
+    Gitleaks' own allow comments are ignored and its config environment variables
+    removed. Gitleaks skips files whose content looks like an application format.
+    Every file therefore starts with an empty line, so the text itself cannot begin
+    with a format marker, and ends with a random per-run canary on its own line that
+    the config flags; a file without a canary finding was not scanned. Canary
+    findings are not returned, and line numbers are those of the original text.
     """
     executable = shutil.which("gitleaks")
     if executable is None:
         raise GuardError("gitleaks not found on PATH")
     env = {k: v for k, v in os.environ.items() if k not in GITLEAKS_ENV_SCRUB}
+    canary = "repoguardcanary" + secrets.token_hex(20)
     with tempfile.TemporaryDirectory(prefix="repo-guard-") as tmp:
         root = Path(tmp)
         scan_dir, work_dir, report = root / "scan", root / "work", root / "report.json"
+        config = root / "config.toml"
         scan_dir.mkdir()
         work_dir.mkdir()
+        config.write_text(gitleaks_config(canary), encoding="utf-8")
         for key, text in texts.items():
             if not re.fullmatch(r"[0-9a-f]+", key):
                 raise GuardError("internal error: non-hex scan key")
-            (scan_dir / key).write_text(text, encoding="utf-8")
+            separator = "\n" if text and not text.endswith("\n") else ""
+            content = f"\n{text}{separator}{canary}\n"
+            (scan_dir / key).write_text(content, encoding="utf-8")
         command = [
             executable,
             "dir",
@@ -521,6 +599,7 @@ def run_gitleaks(texts: dict[str, str]) -> list[tuple[str, int, str]]:
             "--redact",
             "--ignore-gitleaks-allow",
             "--log-level=error",
+            f"--config={config}",
             f"--exit-code={GITLEAKS_LEAK_EXIT}",
             f"--gitleaks-ignore-path={work_dir}",
             "--report-format=json",
@@ -540,12 +619,19 @@ def run_gitleaks(texts: dict[str, str]) -> list[tuple[str, int, str]]:
     if not isinstance(findings, list) or (proc.returncode == GITLEAKS_LEAK_EXIT) != bool(findings):
         raise GuardError("gitleaks report does not match its exit code")
     results = []
+    scanned = set()
     for finding in findings:
+        if not isinstance(finding, dict):
+            raise GuardError("gitleaks report is malformed")
         key = Path(str(finding.get("File", ""))).name
         if key not in texts:
             raise GuardError("gitleaks reported an unexpected file")
-        results.append((key, int(finding.get("StartLine", 0)), str(finding.get("RuleID", "?"))))
-    return results
+        rule = str(finding.get("RuleID", "?"))
+        if rule == GITLEAKS_CANARY_RULE:
+            scanned.add(key)
+        else:
+            results.append((key, max(int(finding.get("StartLine", 0)) - 1, 0), rule))
+    return results, set(texts) - scanned
 
 
 # ----------------------------------------------------------------------------- scanner
@@ -567,9 +653,52 @@ class TextItem:
     targets: list[Target] = field(default_factory=list)
 
 
+@dataclass
+class NameItem:
+    """A name (path, ref, tag or identity name) queued for gitleaks, and where it appears."""
+
+    name: str
+    kind: str
+    targets: list[Target] = field(default_factory=list)
+
+
 def text_key(text: str) -> str:
     """Return the hex key used for a non-blob text."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def name_key(name: str) -> str:
+    """Return the hex key used for a name; its length (65) differs from every text key."""
+    return "0" + text_key(name)
+
+
+def is_armour(value: str) -> bool:
+    """Return True if a signature header value is a well-formed ASCII-armoured block."""
+    lines = value.split("\n")
+    begin = ARMOUR_BEGIN_RE.fullmatch(lines[0])
+    return (
+        begin is not None
+        and len(lines) >= 2
+        and lines[-1] == f"-----END {begin.group('label')}-----"
+        and all(ARMOUR_BODY_RE.fullmatch(line) for line in lines[1:-1])
+    )
+
+
+def header_value_ok(key: str, value: str) -> bool:
+    """Return True if an allowed header's value has the expected shape.
+
+    Identity headers and tag names are checked by the identity and name rules.
+    Signatures must be well-formed armour and are not content-scanned.
+    """
+    if key in ("tree", "parent", "object"):
+        return OID_RE.fullmatch(value) is not None
+    if key == "type":
+        return value in ("commit", "tree", "blob", "tag")
+    if key == "encoding":
+        return ENCODING_RE.fullmatch(value) is not None
+    if key in SIGNATURE_HEADERS:
+        return is_armour(value)
+    return True
 
 
 class Scanner:
@@ -578,8 +707,10 @@ class Scanner:
     def __init__(self, policy: Policy, terms: tuple[PrivateTerm, ...]) -> None:
         self.policy = policy
         self.terms = terms
-        self.violations: list[str] = []
+        self.violations: list[tuple[str, str, str, int | None]] = []
         self.items: dict[str, TextItem] = {}
+        self.names: dict[str, NameItem] = {}
+        self.hidden: dict[str, str] = {}
 
     def report(
         self,
@@ -591,18 +722,43 @@ class Scanner:
     ) -> None:
         """Record one violation unless the path is exempt from the rule.
 
-        Private terms are masked in the location (path, ref or commit label); the rule
-        id, the fixed reason wording and the line number are never masked.
+        Exemptions match the real path. The location (path, ref or commit label) is
+        redacted when the violations are formatted; the rule id, the fixed reason
+        wording and the line number are never redacted.
         """
         globs = self.policy.exempt.get(rule, ())
         if path is not None and any(fnmatch.fnmatchcase(path, g) for g in globs):
             return
-        location = mask_private_terms(location, self.terms)
-        if line_number is not None:
-            location = f"{location}:{line_number}"
-        line = f"{rule}: {location}: {reason}"
-        if line not in self.violations:
-            self.violations.append(line)
+        record = (rule, location, reason, line_number)
+        if record not in self.violations:
+            self.violations.append(record)
+
+    def redact(self, text: str) -> str:
+        """Return text that is safe to print.
+
+        Names flagged by gitleaks become a placeholder; private-term, built-in secret,
+        e-mail and home-directory matches become ``***``; control characters are
+        escaped so a name cannot forge an output line.
+        """
+        for name in sorted(self.hidden, key=len, reverse=True):
+            text = text.replace(name, self.hidden[name])
+        regexes = [t.regex for t in self.terms]
+        regexes += [p.regex for p in self.policy.secrets]
+        regexes.append(self.policy.email)
+        regexes += list(self.policy.home_paths)
+        return escape_control(mask_spans(text, regexes))
+
+    def format_violations(self) -> list[str]:
+        """Return the recorded violations as redacted ``rule: location: reason`` lines."""
+        lines = []
+        for rule, location, reason, line_number in self.violations:
+            shown = self.redact(location)
+            if line_number is not None:
+                shown = f"{shown}:{line_number}"
+            line = f"{rule}: {shown}: {reason}"
+            if line not in lines:
+                lines.append(line)
+        return lines
 
     def add_text(self, key: str, text: str, target: Target) -> None:
         """Queue a text for the content rules and gitleaks."""
@@ -610,8 +766,49 @@ class Scanner:
         if target not in item.targets:
             item.targets.append(target)
 
+    def add_views(self, key: str, views: tuple[str, ...], target: Target) -> None:
+        """Queue every view of one text; the first view uses ``key``."""
+        self.add_text(key, views[0], target)
+        for index, view in enumerate(views[1:], 1):
+            self.add_text(text_key(f"{key}:{index}:{view}"), view, target)
+
+    def _email_allowed(self, address: str) -> bool:
+        return any(allow.search(address) for allow in self.policy.email_allow)
+
+    def _home_path_allowed(self, found: str) -> bool:
+        """Return True if a home path, with escaping and backslashes normalised, is allowed."""
+        candidate = re.sub(r"/+", "/", found.replace("\\/", "/").replace("\\", "/")) + "/"
+        return any(candidate.startswith(a) for a in self.policy.home_path_allow)
+
+    def check_name(self, label: str, name: str, kind: str, path: str | None = None) -> None:
+        """Check a name with the secret, e-mail, home-path and private-term rules.
+
+        The name is also queued for gitleaks; a name gitleaks flags is never printed.
+        """
+        if not name:
+            return
+        policy = self.policy
+        for pattern in policy.secrets:
+            if pattern.regex.search(name):
+                self.report("secret", label, f"{kind}: possible {pattern.name}", path)
+        if "@" in name:
+            for match in policy.email.finditer(name):
+                if not self._email_allowed(match.group(0)):
+                    self.report("personal-data", label, f"e-mail address in {kind}", path)
+        for regex in policy.home_paths:
+            for match in regex.finditer(name):
+                if not self._home_path_allowed(match.group(0)):
+                    self.report("personal-data", label, f"home-directory path in {kind}", path)
+        for term in self.terms:
+            if term.regex.search(name):
+                self.report("private-term", label, f"{kind} matches {term.label}", path)
+        item = self.names.setdefault(name_key(name), NameItem(name, kind))
+        target = Target(label, path)
+        if target not in item.targets:
+            item.targets.append(target)
+
     def check_identity(self, label: str, ident: str) -> None:
-        """Check a ``Name <e-mail> ...`` identity against the identity and private-term rules."""
+        """Check a ``Name <e-mail> ...`` identity against the identity and name rules."""
         match = IDENT_RE.fullmatch(ident.strip())
         if match is None:
             self.report("identity", label, "malformed identity")
@@ -620,8 +817,20 @@ class Scanner:
         if not any(allow.search(email) for allow in self.policy.identity_email_allow):
             self.report("identity", label, "e-mail is not an allowed no-reply address")
         for term in self.terms:
-            if term.regex.search(name) or term.regex.search(email):
+            if term.regex.search(email):
                 self.report("private-term", label, f"identity matches {term.label}")
+        self.check_name(label, name, "identity name")
+
+    def check_headers(
+        self, label: str, headers: dict[str, list[str]], allowed: tuple[str, ...]
+    ) -> None:
+        """Allow only the expected object headers, each with a well-formed value."""
+        for key, values in headers.items():
+            shown = self.redact(key) if HEADER_NAME_RE.fullmatch(key) else "(unprintable name)"
+            if key not in allowed:
+                self.report("object-header", label, f"unexpected header {shown}")
+            elif not all(header_value_ok(key, value) for value in values):
+                self.report("object-header", label, f"malformed {shown} header")
 
     def _glob_any(self, path: str, globs: Iterable[str], lower: bool = False) -> bool:
         candidate = path.lower() if lower else path
@@ -664,9 +873,7 @@ class Scanner:
         if size is not None and size > policy.max_file_bytes and not self._large_allowed(path):
             reason = f"{size} bytes exceeds the {policy.max_file_bytes} byte limit"
             self.report("large-file", path, reason, path)
-        for term in self.terms:
-            if term.regex.search(path):
-                self.report("private-term", path, f"path matches {term.label}", path)
+        self.check_name(path, path, "path", path)
 
     def scan_entries(self, entries: Iterable[Entry]) -> None:
         """Apply path rules to entries and queue their text for the content rules."""
@@ -686,18 +893,17 @@ class Scanner:
             data = contents[entry.oid]
             views = decode_blob(data)
             target = Target(entry.path, entry.path)
+            if views is None and self._glob_any(entry.path, policy.binary_allow_globs, lower=True):
+                views = nul_free_views(data)
             if views is not None:
-                self.add_text(entry.oid, views[0], target)
-                for index, view in enumerate(views[1:], 1):
-                    self.add_text(text_key(f"{entry.oid}:{index}:{view}"), view, target)
+                self.add_views(entry.oid, views, target)
             else:
                 for view in nul_free_views(data):
                     self.check_secrets_only(entry.path, view)
-                if not self._glob_any(entry.path, policy.binary_allow_globs, lower=True):
-                    self.report("binary", entry.path, "binary file is not allowlisted", entry.path)
+                self.report("binary", entry.path, "binary file is not allowlisted", entry.path)
 
     def check_secrets_only(self, path: str, text: str) -> None:
-        """Apply only the built-in secret patterns (used for binaries)."""
+        """Apply only the built-in secret patterns (used for rejected binaries)."""
         for number, line in enumerate(text.split("\n"), 1):
             for pattern in self.policy.secrets:
                 if pattern.regex.search(line):
@@ -727,9 +933,11 @@ class Scanner:
         )
         self.scan_entries(parse_raw_diff(diff))
         for commit, raw in read_objects(commit_list).items():
-            headers, message = parse_object(raw)
+            headers, body = parse_object(raw)
             label = f"commit {commit[:12]}"
-            self.add_text(text_key(message), message, Target(f"{label} message"))
+            views = text_views(body)
+            self.add_views(text_key(views[0]), views, Target(f"{label} message"))
+            self.check_headers(label, headers, COMMIT_HEADERS)
             for role in ("author", "committer"):
                 idents = headers.get(role) or [""]
                 for ident in idents:
@@ -741,15 +949,19 @@ class Scanner:
         for _ in range(MAX_TAG_DEPTH):
             if kind != "tag":
                 break
-            headers, message = parse_object(read_objects([oid])[oid])
+            headers, body = parse_object(read_objects([oid])[oid])
             label = f"tag {oid[:12]}"
-            self.add_text(text_key(message), message, Target(f"{label} message"))
+            views = text_views(body)
+            self.add_views(text_key(views[0]), views, Target(f"{label} message"))
+            self.check_headers(label, headers, TAG_HEADERS)
+            for name in headers.get("tag", []):
+                self.check_name(f"{label} name", name, "tag name")
             for ident in headers.get("tagger", []):
                 self.check_identity(f"{label} tagger", ident)
             oid = require_oid((headers.get("object") or [""])[0], "tag target")
             kind = object_type(oid)
         else:
-            raise GuardError(f"tag chain of {ref} is too deep")
+            raise GuardError("tag chain of a pushed ref is too deep")
         if kind != "commit":
             kind = mask_private_terms(kind, self.terms)
             self.report("ref-target", f"ref {ref}", f"points to a {kind}, not a commit")
@@ -766,12 +978,11 @@ class Scanner:
                     findings.append(("secret", number, f"possible {pattern.name}"))
             if "@" in line:
                 for match in policy.email.finditer(line):
-                    if not any(allow.search(match.group(0)) for allow in policy.email_allow):
+                    if not self._email_allowed(match.group(0)):
                         findings.append(("personal-data", number, "e-mail address"))
             for regex in policy.home_paths:
                 for match in regex.finditer(line):
-                    candidate = match.group(0) + "/"
-                    if not any(candidate.startswith(a) for a in policy.home_path_allow):
+                    if not self._home_path_allowed(match.group(0)):
                         findings.append(("personal-data", number, "home-directory path"))
             for pattern in policy.attribution:
                 if pattern.regex.search(line):
@@ -781,6 +992,10 @@ class Scanner:
                     findings.append(("private-term", number, f"matches {term.label}"))
         return findings
 
+    def hide(self, item: NameItem) -> None:
+        """Never print this name again; locations show a placeholder instead."""
+        self.hidden[item.name] = f"<hidden {item.kind}, {len(item.name)} characters>"
+
     def finish(self) -> list[str]:
         """Run content rules and gitleaks over every queued text; return all violations."""
         for item in self.items.values():
@@ -788,24 +1003,43 @@ class Scanner:
                 for target in item.targets:
                     self.report(rule, target.label, reason, target.path, number)
         texts = {key: item.text for key, item in self.items.items()}
-        for key, number, gitleaks_rule in run_gitleaks(texts):
+        texts.update({key: name.name for key, name in self.names.items()})
+        findings, unscanned = run_gitleaks(texts)
+        for key, number, gitleaks_rule in findings:
             reason = f"gitleaks rule {mask_private_terms(gitleaks_rule, self.terms)}"
-            for target in self.items[key].targets:
-                self.report("gitleaks", target.label, reason, target.path, number)
-        return self.violations
+            if key in self.names:
+                name = self.names[key]
+                self.hide(name)
+                for target in name.targets:
+                    self.report("gitleaks", target.label, f"{name.kind}: {reason}", target.path)
+            else:
+                for target in self.items[key].targets:
+                    self.report("gitleaks", target.label, reason, target.path, number)
+        for key in sorted(unscanned):
+            if key in self.names:
+                name = self.names[key]
+                self.hide(name)
+                reason = f"{name.kind} could not be scanned by gitleaks"
+                for target in name.targets:
+                    self.report("unscannable", target.label, reason, target.path)
+            else:
+                reason = "content could not be scanned by gitleaks"
+                for target in self.items[key].targets:
+                    self.report("unscannable", target.label, reason, target.path)
+        return self.format_violations()
 
 
 # ---------------------------------------------------------------------------- commands
 
 
-def mask_private_terms(text: str, terms: Iterable[PrivateTerm]) -> str:
-    """Replace every private-term match in a string with ``***``.
+def mask_spans(text: str, regexes: Iterable[re.Pattern[str]]) -> str:
+    """Replace every match of any regex in a string with ``***``.
 
-    Match spans of all terms are found on the original string and merged before
-    masking, so overlapping terms cannot leave part of a term visible.
+    Match spans of all regexes are found on the original string and merged before
+    masking, so overlapping matches cannot leave part of a match visible.
     """
     spans = sorted(
-        (m.start(), m.end()) for t in terms for m in t.regex.finditer(text) if m.end() > m.start()
+        (m.start(), m.end()) for r in regexes for m in r.finditer(text) if m.end() > m.start()
     )
     merged: list[list[int]] = []
     for start, end in spans:
@@ -816,6 +1050,21 @@ def mask_private_terms(text: str, terms: Iterable[PrivateTerm]) -> str:
     for start, end in reversed(merged):
         text = text[:start] + "***" + text[end:]
     return text
+
+
+def mask_private_terms(text: str, terms: Iterable[PrivateTerm]) -> str:
+    """Replace every private-term match in a string with ``***``."""
+    return mask_spans(text, (t.regex for t in terms))
+
+
+def escape_control(text: str) -> str:
+    """Escape control, format and line-separator characters (newline and escape included)."""
+    escaped = []
+    for c in text:
+        if unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp"):
+            c = f"\\x{ord(c):02x}" if ord(c) < 0x100 else f"\\u{ord(c):04x}"
+        escaped.append(c)
+    return "".join(escaped)
 
 
 def terms_for_masking() -> tuple[PrivateTerm, ...]:
@@ -867,30 +1116,25 @@ def cmd_staged(args: argparse.Namespace) -> int:
     return run_scan(args, collect)
 
 
-def strip_scissors(message: str) -> str:
-    """Drop git's own verbose-commit section (scissors line plus git's note below it).
-
-    A scissors line without git's note can come from ``-m`` or ``-F`` and is kept.
-    """
-    lines = message.split("\n")
-    for index, line in enumerate(lines[:-1]):
-        if line == SCISSORS_LINE and lines[index + 1].startswith(SCISSORS_NOTE):
-            return "\n".join(lines[:index])
-    return message
-
-
 def cmd_message(args: argparse.Namespace) -> int:
-    """Check a commit message file (commit-msg); comment lines are checked too."""
+    """Check a whole commit message file (commit-msg); comment lines are checked too."""
+    try:
+        raw = Path(args.file).read_bytes()
+    except OSError as exc:
+        raise GuardError(f"cannot read commit message file: {exc}") from exc
+    views = text_views(raw)
 
     def collect(scanner: Scanner) -> None:
-        try:
-            raw = Path(args.file).read_bytes()
-        except OSError as exc:
-            raise GuardError(f"cannot read commit message file: {exc}") from exc
-        message = strip_scissors(decode_text(raw))
-        scanner.add_text(text_key(message), message, Target("commit-message"))
+        scanner.add_views(text_key(views[0]), views, Target("commit-message"))
 
-    return run_scan(args, collect)
+    code = run_scan(args, collect)
+    if code == EXIT_VIOLATIONS and SCISSORS_LINE in views[0].split("\n"):
+        print(
+            "repo-guard: hint: the diff that git commit -v shows below the scissors line "
+            "is checked as message text",
+            file=sys.stderr,
+        )
+    return code
 
 
 def push_commits(lines: Iterable[str], scanner: Scanner) -> list[str]:
@@ -903,7 +1147,7 @@ def push_commits(lines: Iterable[str], scanner: Scanner) -> list[str]:
     updates = []
     remote_known = []
     for line in lines:
-        fields = line.split()
+        fields = line.rsplit(None, 3)
         if not fields:
             continue
         if len(fields) != 4:
@@ -917,7 +1161,7 @@ def push_commits(lines: Iterable[str], scanner: Scanner) -> list[str]:
             updates.append((local_oid, remote_ref, remote_oid))
     commits: list[str] = []
     for local_oid, remote_ref, remote_oid in updates:
-        scanner.add_text(text_key(remote_ref), remote_ref, Target(f"ref {remote_ref}"))
+        scanner.check_name(f"ref {remote_ref}", remote_ref, "ref name")
         commit = scanner.peel_ref(local_oid, remote_ref)
         if commit is None:
             continue
@@ -964,8 +1208,8 @@ def cmd_text(args: argparse.Namespace) -> int:
     """Check free text from stdin (titles, bodies, branch names, release notes)."""
 
     def collect(scanner: Scanner) -> None:
-        text = decode_text(sys.stdin.buffer.read())
-        scanner.add_text(text_key(text), text, Target(args.label))
+        views = text_views(sys.stdin.buffer.read())
+        scanner.add_views(text_key(views[0]), views, Target(args.label))
 
     return run_scan(args, collect)
 
@@ -981,29 +1225,61 @@ def source_files() -> dict[str, Path]:
     return {rel: GUARD_DIR.parent / rel for rel in INSTALL_FILES}
 
 
+def replace_file(destination: Path, data: bytes, mode: int) -> None:
+    """Write a file through a temporary file in the same directory and ``os.replace``."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".tmp-", delete=False) as tmp:
+        tmp.write(data)
+    temporary = Path(tmp.name)
+    try:
+        temporary.chmod(mode)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def remove_stale(target: Path, keep: Iterable[str]) -> None:
+    """Remove every file and directory under target that is not part of the install set."""
+    keep_files = set(keep)
+    keep_dirs = {rel.rsplit("/", 1)[0] for rel in keep_files if "/" in rel}
+    for root, dirs, files in os.walk(target, topdown=False):
+        base = Path(root)
+        for name in files:
+            if (base / name).relative_to(target).as_posix() not in keep_files:
+                (base / name).unlink()
+        for name in dirs:
+            path = base / name
+            if path.is_symlink():
+                path.unlink()
+            elif path.relative_to(target).as_posix() not in keep_dirs:
+                path.rmdir()
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     """Copy the guard into the git directory and point core.hooksPath at the copy."""
     if git_run(["rev-parse", "--is-inside-work-tree"]).stdout.strip() != b"true":
         raise GuardError("not inside a git work tree")
+    terms = None
+    if args.private_terms:
+        terms = Path(args.private_terms).expanduser().resolve()
+        if not terms.is_file():
+            raise GuardError(f"private terms file not found: {terms}")
     try:
         payload = {rel: path.read_bytes() for rel, path in source_files().items()}
     except OSError as exc:
         raise GuardError(f"cannot read guard files: {exc}") from exc
     target = install_dir()
-    shutil.rmtree(target, ignore_errors=True)
-    for rel, data in payload.items():
-        destination = target / rel
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(data)
-        destination.chmod(0o644 if rel.endswith(".toml") else 0o755)
+    try:
+        for rel, data in payload.items():
+            replace_file(target / rel, data, 0o644 if rel.endswith(".toml") else 0o755)
+        remove_stale(target, payload)
+    except OSError as exc:
+        raise GuardError(f"cannot install guard files: {exc}") from exc
     hooks = str(target / "hooks")
     git(["config", "--local", "core.hooksPath", hooks])
     print(f"installed guard copy in {target}")
     print(f"set core.hooksPath = {hooks}")
-    if args.private_terms:
-        terms = Path(args.private_terms).expanduser().resolve()
-        if not terms.is_file():
-            raise GuardError(f"private terms file not found: {terms}")
+    if terms is not None:
         git(["config", "--local", "guard.privateTermsFile", str(terms)])
         git(["config", "--local", "guard.requirePrivateTerms", "true"])
         print(f"set guard.privateTermsFile = {terms}")
@@ -1011,13 +1287,20 @@ def cmd_install(args: argparse.Namespace) -> int:
     return EXIT_CLEAN
 
 
-def reference_bytes(rel: str) -> bytes | None:
-    """Return the reference copy of an installed file: main's version, else the local file."""
+def reference_bytes(rel: str, installed: Path) -> bytes | None:
+    """Return the reference copy of an installed file: main's version, else the local file.
+
+    The local file is used only when it is not the installed file itself; otherwise
+    there is no reference and None is returned.
+    """
     proc = git_run(["cat-file", "blob", f"{REFERENCE_BRANCH}:tools/{rel}"])
     if proc.returncode == 0:
         return proc.stdout
+    local = source_files()[rel]
     try:
-        return source_files()[rel].read_bytes()
+        if local.resolve() == installed.resolve():
+            return None
+        return local.read_bytes()
     except OSError:
         return None
 
@@ -1042,9 +1325,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if target is not None:
         for rel in INSTALL_FILES:
             installed = target / rel
-            ok = installed.is_file() and installed.read_bytes() == reference_bytes(rel)
+            reference = reference_bytes(rel, installed)
+            ok = installed.is_file() and installed.read_bytes() == reference
             message = f"installed {rel} is current"
-            if not ok:
+            if reference is None:
+                message += " (no reference copy: main has none; run doctor from a checkout)"
+            elif not ok:
                 message += " (re-run install from an up-to-date main checkout)"
             checks.append((ok, message))
     checks.append((shutil.which("gitleaks") is not None, "gitleaks is on PATH"))
