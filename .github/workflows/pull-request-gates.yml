@@ -1,13 +1,17 @@
 name: sensitive-paths
 
 # Required check on the default branch: fails while a pull request changes a sensitive path and
-# does not carry the owner-approved label. New commits remove the label, so it approves only
-# what was reviewed. The pull request title has its own check in pr-title.yml.
+# has not just been given the owner-approved label. Every other run removes the label, so it
+# approves only what was reviewed. The pull request title has its own check in pr-title.yml.
 #
 # The trigger is pull_request_target on purpose: the workflow then runs from, and checks out,
 # the copy on the default branch, so a pull request cannot change the check that gates it. That
 # is safe only because no code from the pull request is checked out or run here. Its head
 # commit is fetched as data, to list the paths it changes. Keep it that way.
+#
+# GitHub blocks pull_request_target on public repositories by default. The repository's Actions
+# policy in .github/rulesets/allow-pull-request-gates.json allows it for this workflow and
+# pr-title.yml only. Without it, neither check starts and no pull request can merge.
 
 on:
   pull_request_target:
@@ -18,8 +22,13 @@ on:
 
 permissions: {}
 
-# No concurrency group: a queued run that is replaced by a newer one never runs, so a replaced
-# push run would skip the label removal below.
+# One run at a time per pull request, in the order the runs are queued, so the result of an
+# older run cannot land after that of a newer one. A newer run replaces a run that is still
+# waiting. That cannot carry an old approval onto new commits: every run that does not approve
+# removes the label, and a run approves only the head the pull request has when it runs.
+concurrency:
+  group: sensitive-paths-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -48,7 +57,6 @@ jobs:
           EVENT_LABEL: ${{ github.event.label.name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          LABELED: ${{ contains(github.event.pull_request.labels.*.name, 'owner-approved') }}
         run: |
           # Git pathspecs. A plain directory covers everything below it; a glob needs
           # its own "/**" line to cover a package directory as well as a module.
@@ -76,37 +84,35 @@ jobs:
           # Only adding the owner-approved label counts as approval, and only while the
           # pull request still has the head the event names and still carries the label.
           # That rules out a stale event, a re-run of an old run, and a label added just
-          # before a push. Any other label event is not an approval and leaves the label
-          # alone: on a pull request that changes a sensitive path, the owner then removes
-          # and adds owner-approved again. New commits, or a reopened pull request, have not
-          # been reviewed: the label is removed, and the job fails if it is still there.
+          # before a push.
           approved=false
-          case "$ACTION" in
-            labeled | unlabeled)
-              if [[ "$ACTION" == labeled && "$EVENT_LABEL" == owner-approved ]]; then
-                read -r live_head live_labeled < <(live_state)
-                if [[ "$live_head" == "$HEAD_SHA" && "$live_labeled" == true ]]; then
-                  approved=true
-                else
-                  echo "The head or the label changed since this event: not approved."
-                fi
+          if [[ "$ACTION" == labeled && "$EVENT_LABEL" == owner-approved ]]; then
+            # A failed read leaves the values empty: not approved, and the label is removed.
+            read -r live_head live_labeled < <(live_state) || true
+            if [[ "$live_head" == "$HEAD_SHA" && "$live_labeled" == true ]]; then
+              approved=true
+            else
+              echo "The head or the label changed since this event: not approved."
+            fi
+          fi
+          # Every other run removes the label: new commits, a reopened pull request and any
+          # other label change have not been approved. The label is removed whatever the
+          # event says, because the event's label list can predate a label added since.
+          # Removal fails with 404 when the label is not there; any failure is accepted
+          # only if the label is gone, and the job fails if it is still there.
+          if [[ "$approved" != true ]]; then
+            if delete_error=$(gh api --silent --method DELETE \
+              "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels/owner-approved" 2>&1); then
+              echo "Removed the owner-approved label: it approves only a change it was added for."
+            else
+              read -r _ live_labeled < <(live_state) || true
+              if [[ "$live_labeled" != false ]]; then
+                printf '%s\n' "$delete_error" | sed 's/^/- /'
+                echo "::error::Could not remove the owner-approved label."
+                exit 1
               fi
-              ;;
-            *)
-              if [[ "$LABELED" == true ]]; then
-                # A second run for a quick second push may find the label already gone.
-                if ! gh api --silent --method DELETE \
-                  "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels/owner-approved"; then
-                  read -r _ live_labeled < <(live_state)
-                  if [[ "$live_labeled" != false ]]; then
-                    echo "::error::Could not remove the owner-approved label."
-                    exit 1
-                  fi
-                fi
-                echo "Removed the owner-approved label: new commits need a new approval."
-              fi
-              ;;
-          esac
+            fi
+          fi
           git fetch --quiet --no-tags origin "$HEAD_SHA"
           # Three dots: what the pull request changes since it left the default branch.
           # Renames are listed as a removal and an addition, so neither side can hide.
