@@ -34,7 +34,7 @@ NonNegInt = Annotated[int, Field(ge=0)]
 NonNegFloat = Annotated[float, Field(ge=0)]
 
 
-def _tuple_from_list(value: object) -> object:
+def tuple_from_list(value: object) -> object:
     """Accept a list where a tuple is expected; strict mode otherwise allows only tuples."""
     return tuple(value) if isinstance(value, list) else value
 
@@ -44,7 +44,14 @@ def _hide_default(schema: dict[str, Any]) -> None:
     schema.pop("default", None)
 
 
-_STRICT = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+STRICT_CONFIG = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+"""Model config of every schema: immutable, no extra fields, no coercion, finite floats only."""
+
+Track = Literal["ci_diagnosis", "test_generation"]
+"""The two tracks: diagnosing failed CI jobs and writing tests that kill surviving mutants."""
+
+FinishReason = Literal["stop", "length", "refusal", "error"]
+"""Why a generation stopped."""
 
 REQUIRE_ID = {"require_id": True}
 """Validation context under which a record without an id is rejected; the readers pass it."""
@@ -77,7 +84,7 @@ class Record(BaseModel):
         meta: Free-form notes such as timestamps or host names; not part of the id.
     """
 
-    model_config = _STRICT
+    model_config = STRICT_CONFIG
 
     schema_version: Literal[1] = 1
     kind: str
@@ -131,7 +138,7 @@ class TaskRecord(Record):
     """
 
     kind: Literal["task"] = "task"
-    track: Literal["ci_diagnosis", "test_generation"]
+    track: Track
     dataset: Name
     split: Literal["train", "validation", "test"]
     lineage: Name
@@ -155,7 +162,7 @@ class GenerationParams(BaseModel):
         seed: Sampling seed, when the backend supports one.
     """
 
-    model_config = _STRICT
+    model_config = STRICT_CONFIG
 
     temperature: NonNegFloat
     top_p: Annotated[float, Field(gt=0, le=1)] = 1.0
@@ -178,9 +185,11 @@ class SystemSpec(BaseModel):
         prompt_template: Name of the prompt template.
         prompt_sha256: Content id of the template text.
         params: Sampling settings.
+        response_schema_sha256: Content id of the JSON schema enforced on the output, or None
+            for free text; the None default keeps every existing id.
     """
 
-    model_config = _STRICT
+    model_config = STRICT_CONFIG
 
     backend: Name
     engine_version: Name | None = None
@@ -192,6 +201,7 @@ class SystemSpec(BaseModel):
     prompt_template: Name
     prompt_sha256: ContentId
     params: GenerationParams
+    response_schema_sha256: ContentId | None = None
 
     @model_validator(mode="after")
     def _check_adapter(self) -> Self:
@@ -209,7 +219,7 @@ class SystemSpec(BaseModel):
 class Usage(BaseModel):
     """Token counts reported by the backend for one generation."""
 
-    model_config = _STRICT
+    model_config = STRICT_CONFIG
 
     input_tokens: NonNegInt
     output_tokens: NonNegInt
@@ -237,7 +247,7 @@ class GenerationRecord(Record):
     system: SystemSpec
     sample_index: NonNegInt
     output_text: str
-    finish_reason: Literal["stop", "length", "refusal", "error"]
+    finish_reason: FinishReason
     error: Name | None = None
     usage: Usage
     latency_ms: NonNegFloat
@@ -270,7 +280,7 @@ class VerificationRecord(Record):
     verifier: Name
     verifier_version: Name
     verdict: Literal["accepted", "rejected", "error"]
-    reasons: Annotated[tuple[str, ...], BeforeValidator(_tuple_from_list)] = ()
+    reasons: Annotated[tuple[str, ...], BeforeValidator(tuple_from_list)] = ()
     details: dict[str, JsonValue] = Field(default_factory=dict)
     duration_ms: NonNegFloat
 
@@ -292,7 +302,7 @@ class ScoreRecord(Record):
     system_id: ContentId
     metric: Name
     value: float
-    verification_ids: Annotated[tuple[ContentId, ...], BeforeValidator(_tuple_from_list)] = ()
+    verification_ids: Annotated[tuple[ContentId, ...], BeforeValidator(tuple_from_list)] = ()
     details: dict[str, JsonValue] = Field(default_factory=dict)
 
 

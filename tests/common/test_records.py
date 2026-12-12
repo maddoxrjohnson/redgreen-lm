@@ -109,6 +109,7 @@ SYSTEM_CHANGES: dict[str, Any] = {
     "prompt_template": "other",
     "prompt_sha256": OTHER_ID,
     "params": GenerationParams(temperature=0.0, max_output_tokens=512, seed=8),
+    "response_schema_sha256": OTHER_ID,
 }
 
 
