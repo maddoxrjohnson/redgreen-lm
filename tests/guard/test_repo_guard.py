@@ -54,6 +54,11 @@ def fake_gitleaks_only_token() -> str:
     return "sk" + "_live_" + "51" + "Abc123Xyz9" * 3
 
 
+def key_block_label() -> str:
+    """The armour label of an OpenSSH key block, split so this file passes the guard."""
+    return "OPENSSH PRIVATE" + " KEY"
+
+
 def fake_email() -> str:
     return "jane.doe" + "@" + "corp-mail" + ".io"
 
@@ -932,6 +937,17 @@ GOOD_SIGNATURE = (
     f"gpgsig {ARMOUR_BEGIN}\n " + "U1NIU0lH" * 8 + "\n \n " + "QUJD" * 5 + "=\n =QUJD\n"
     f" {ARMOUR_END}\n"
 )
+PGP_BEGIN = "-----BEGIN PGP SIGNATURE-----"
+PGP_END = "-----END PGP SIGNATURE-----"
+PGP_DATA = " " + "wsFcBAAB" * 8 + "\n " + "QUJD" * 5 + "=\n =QUJD\n"
+# The form GitHub writes on the commits it signs: an empty line after END.
+GITHUB_SIGNATURE = f"gpgsig {PGP_BEGIN}\n \n{PGP_DATA} {PGP_END}\n \n"
+
+
+def armoured(*header_lines: str, blank: bool = True) -> str:
+    """Return a PGP signature header with armour ``Key: value`` lines before the data."""
+    lines = "".join(f" {line}\n" for line in header_lines)
+    return f"gpgsig {PGP_BEGIN}\n{lines}" + (" \n" if blank else "") + f"{PGP_DATA} {PGP_END}\n"
 
 
 @pytest.mark.parametrize(
@@ -939,6 +955,26 @@ GOOD_SIGNATURE = (
     [
         ("", True),
         (GOOD_SIGNATURE, True),
+        (GITHUB_SIGNATURE, True),
+        (GITHUB_SIGNATURE.replace("gpgsig ", "gpgsig-sha256 "), True),
+        (armoured("Version: GnuPG v1", "Comment: signed on the build host"), True),
+        (armoured("Hash: SHA256") + " \n \n", True),
+        (armoured("Version: GnuPG v1", blank=False), False),
+        (armoured("X-Note: hello"), False),
+        (armoured("Comment: café"), False),
+        (armoured("Comment: " + "x" * 201), False),
+        (f"gpgsig {PGP_BEGIN}\n \n{PGP_DATA} Comment: late\n {PGP_END}\n", False),
+        (f"gpgsig {PGP_BEGIN}\n Version: GnuPG v1\n {PGP_END}\n", False),
+        (f"gpgsig {PGP_BEGIN}\n \n{PGP_DATA} {PGP_END}\n \n trailing\n", False),
+        (f"gpgsig {PGP_BEGIN}\n \n{PGP_DATA} {ARMOUR_END}\n \n", False),
+        (f"gpgsig {PGP_BEGIN}\n \n{PGP_DATA} {PGP_END}\n  \n", False),
+        (f"gpgsig {PGP_BEGIN}\n \n{PGP_DATA} {PGP_END}\n \t\n", False),
+        (f"gpgsig {PGP_BEGIN}\n \n{PGP_DATA} {PGP_END}\r\n", False),
+        (f"gpgsig {PGP_BEGIN}\n \n{PGP_DATA} {PGP_END}\n \r\n", False),
+        (armoured("Version: GnuPG v1").replace("PGP SIGNATURE", "SSH SIGNATURE"), False),
+        (GITHUB_SIGNATURE.replace("PGP SIGNATURE", "PGP MESSAGE"), False),
+        (GITHUB_SIGNATURE.replace("PGP SIGNATURE", key_block_label()), False),
+        (GITHUB_SIGNATURE.replace("PGP SIGNATURE", "SIGNED MESSAGE"), True),
         ("encoding ISO-8859-1\n", True),
         ("mergetag object " + "1" * 40 + "\n type commit\n tag v1\n", False),
         ("encoding see " + fake_email() + "\n", False),
@@ -956,6 +992,49 @@ def test_commit_headers_are_allowlisted(repo: Repo, headers: str, passes: bool) 
     else:
         assert_rejected(proc, "object-header")
         assert fake_email() not in output(proc)
+
+
+@pytest.mark.parametrize(
+    ("value", "rule"),
+    [
+        (fake_email(), "personal-data"),
+        (fake_home_path(), "personal-data"),
+        (fake_aws_key(), "secret"),
+        (fake_gitleaks_only_token(), "gitleaks"),
+    ],
+)
+def test_signature_armour_headers_get_the_name_rules(repo: Repo, value: str, rule: str) -> None:
+    assert repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
+    oid = craft_commit(repo, armoured("Version: GnuPG v1", f"Comment: {value}"))
+    proc = repo.guard("push", "origin", stdin=push_line(oid))
+    assert_rejected(proc, rule)
+    assert "signature header" in output(proc)
+    assert value not in output(proc)
+
+
+def test_signature_armour_headers_get_the_private_terms(terms_repo: Repo) -> None:
+    assert terms_repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
+    oid = craft_commit(terms_repo, armoured(f"Comment: built for {PRIVATE_TERM}"))
+    proc = terms_repo.guard("push", "origin", stdin=push_line(oid))
+    assert_rejected(proc, "private-term")
+    assert PRIVATE_TERM.lower() not in output(proc).lower()
+
+
+def test_commit_signed_the_way_github_signs_passes_the_history_scan(repo: Repo) -> None:
+    assert repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
+    head = repo.git("rev-parse", "HEAD").stdout.strip()
+    tree = repo.git("rev-parse", "HEAD^{tree}").stdout.strip()
+    raw = (
+        f"tree {tree}\nparent {head}\n"
+        f"author Guard Tester <{IDENTITY_EMAIL}> 1700000000 +0000\n"
+        "committer GitHub <noreply@github.com> 1700000000 +0000\n"
+        f"{GITHUB_SIGNATURE}\nfeat: squashed change (#1)\n"
+    )
+    proc = repo.run(["git", "hash-object", "-t", "commit", "-w", "--stdin"], raw)
+    assert proc.returncode == 0, output(proc)
+    repo.git("update-ref", "HEAD", proc.stdout.strip())
+    proc = repo.guard("history")
+    assert proc.returncode == 0, output(proc)
 
 
 def test_unprintable_and_private_header_names_are_not_printed(terms_repo: Repo) -> None:
