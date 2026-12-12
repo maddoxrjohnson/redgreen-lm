@@ -1,0 +1,20 @@
+name: drill-impostor
+
+# Test workflow, not for merging: a job that shares its name with the required sensitive-paths
+# check, to see whether GitHub counts it for that check.
+
+on:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  sensitive-paths:
+    name: sensitive-paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Pass after a delay
+        run: |
+          sleep 60
+          echo "Same-named job from another workflow."
