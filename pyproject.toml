@@ -79,7 +79,8 @@ xfail_strict = true
 
 [tool.coverage.run]
 branch = true
-source = ["redgreen_lm"]
+source = ["redgreen_lm", "tools/guard"]
+patch = ["subprocess"]
 
 [tool.coverage.report]
 fail_under = 85
