@@ -1,0 +1,107 @@
+name: ci
+
+# Every job in this workflow is a required check on the default branch. Do not put a
+# condition on a job: a skipped job counts as passed.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # Mondays, 05:17 UTC. Repeats every check without a new commit, so the full-history
+    # leak scan and the dependency audit also catch what was published since the last run.
+    - cron: "17 5 * * 1"
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Tool pins. The names avoid the prefix that uv reads as settings. The gitleaks pins live in
+  # the install-gitleaks action.
+  PIN_UV_VERSION: "0.12.17"
+  PIN_UV_SHA256: fa82fd8dde8e8eefdecada6aa0889666556cfceb690d06e0c3bca49eb3070a63
+  PIN_PYTHON_VERSION: "3.12"
+
+jobs:
+  make:
+    # One job per Makefile target, so the checks are the commands contributors run locally.
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [lint, types, test, smoke, audit]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.PIN_UV_VERSION }}
+          checksum: ${{ env.PIN_UV_SHA256 }}
+          require-checksums: true
+          python-version: ${{ env.PIN_PYTHON_VERSION }}
+          enable-cache: false
+
+      - name: Install gitleaks
+        # The guard's tests run the real scanner.
+        if: matrix.target == 'test'
+        uses: ./.github/actions/install-gitleaks
+
+      - name: Run the make target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: make "$TARGET"
+
+  guards:
+    # Leak guard over the tree and the full history of the commit under test.
+    name: guards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks
+        uses: ./.github/actions/install-gitleaks
+
+      - name: Take the guard and its policy from the default branch
+        # A pull request is judged by the guard already on the default branch, so it cannot
+        # relax the rules that check it, whatever branch it targets. The full ref name cannot
+        # be shadowed by a tag. Other events use the commit's own copy.
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            source="refs/remotes/origin/$DEFAULT_BRANCH"
+          else
+            source=HEAD
+          fi
+          mkdir "$RUNNER_TEMP/guard"
+          for file in repo_guard.py policy.toml; do
+            git show "$source:tools/guard/$file" > "$RUNNER_TEMP/guard/$file"
+          done
+
+      - name: Scan the tree
+        run: python3 -I "$RUNNER_TEMP/guard/repo_guard.py" tree
+
+      - name: Scan the full history
+        run: python3 -I "$RUNNER_TEMP/guard/repo_guard.py" history
