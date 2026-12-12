@@ -26,10 +26,11 @@ Run all checks before you open a pull request:
 make check
 ```
 
-This runs `ruff` (lint and formatting), `mypy` in strict mode, the tests with branch coverage
-and the leak guard. The coverage floor applies to `make test`; a plain `uv run pytest` on a
-single test does not measure coverage. `make format` applies the formatter and safe lint fixes. `make` with no
-target lists every target.
+This runs `ruff` (lint and formatting), `mypy` in strict mode, the tests with branch coverage,
+a smoke test that builds the package and imports it from the wheel, an audit of the locked
+dependencies (it needs network access) and the leak guard. The coverage floor applies to
+`make test`; a plain `uv run pytest` on a single test does not measure coverage. `make format`
+applies the formatter and safe lint fixes. `make` with no target lists every target.
 
 ## Commits
 
@@ -43,6 +44,19 @@ target lists every target.
 
 Keep pull requests small and focused on one change. Changes to shared files such as
 `pyproject.toml`, `uv.lock` or the guard policy are easier to review in their own pull request.
+
+Continuous integration runs the `make` targets above on every pull request, with Python 3.12,
+and scans the tree and the full history with the leak guard. For a pull request, the guard and
+its policy are taken from the target branch, not from the pull request. A change to
+`tools/guard/` therefore applies to later pull requests, not to the one that makes it.
+
+A pull request that changes a sensitive path waits for the maintainer's `owner-approved`
+label. Sensitive paths are `.github/`, the leak guard and its hooks, `.gitignore`, the licence
+files, the evaluation protocol, and the sandbox policy and redaction code; the exact list is
+in `.github/workflows/sensitive-paths.yml`.
+
+Pull requests are merged by squash, so `main` gets one commit per pull request, named after
+the pull request title. Give the title a conventional subject, as for commits.
 
 ## The leak guard
 

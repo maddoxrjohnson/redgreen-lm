@@ -1,0 +1,78 @@
+name: sensitive-paths
+
+# Fails while a pull request changes a sensitive path and does not carry the
+# owner-approved label. The check is required on the default branch.
+#
+# The trigger is pull_request_target on purpose: the workflow then runs from the copy on
+# the target branch, so a pull request cannot change the check that gates it. That is
+# safe only because no code from the pull request is checked out or run here. Its head
+# commit is fetched as data, to list the paths it changes. Keep it that way.
+
+on:
+  pull_request_target:
+    # "edited" covers a change of target branch; the label events re-run the check
+    # when the label is added or removed.
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled]
+
+permissions: {}
+
+concurrency:
+  group: sensitive-paths-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sensitive-paths:
+    name: sensitive-paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the target branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require the label when a sensitive path changes
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'owner-approved') }}
+        run: |
+          # Git pathspecs. A plain directory covers everything below it; a glob needs
+          # its own "/**" line to cover a package directory as well as a module.
+          sensitive=(
+            .github
+            .gitignore
+            tools/guard
+            tools/hooks
+            LICENSE
+            NOTICE
+            docs/licences.md
+            docs/evaluation-protocol.md
+            ':(glob)src/redgreen_lm/sandbox/policy*'
+            ':(glob)src/redgreen_lm/sandbox/policy*/**'
+            ':(glob)src/redgreen_lm/common/redact*'
+            ':(glob)src/redgreen_lm/common/redact*/**'
+          )
+          git fetch --quiet --no-tags origin "$HEAD_SHA"
+          # Three dots: what the pull request changes since it left the target branch.
+          # Renames are listed as a removal and an addition, so neither side can hide.
+          changed=$(git diff --no-renames --name-only HEAD...FETCH_HEAD -- "${sensitive[@]}")
+          if [[ -z "$changed" ]]; then
+            echo "No sensitive path is changed."
+            exit 0
+          fi
+          echo "Sensitive paths changed:"
+          # Indented, so a file name is never read as a workflow command.
+          sed 's/^/  /' <<< "$changed"
+          if [[ "$APPROVED" == true ]]; then
+            echo "The owner-approved label is present."
+            exit 0
+          fi
+          echo "::error::This pull request changes a sensitive path. It needs the owner-approved label."
+          exit 1
