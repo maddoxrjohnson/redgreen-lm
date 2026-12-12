@@ -1,4 +1,4 @@
-# Run `make` with no target to list the targets.
+# Run `make` with no target to list the available targets.
 .DEFAULT_GOAL := help
 .PHONY: help sync lint format types test smoke audit guard check
 
