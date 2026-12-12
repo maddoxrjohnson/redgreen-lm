@@ -33,7 +33,7 @@ make check
 ```
 
 `make` with no target lists the available targets. `make check` runs the linter, the type
-checker, the tests with coverage and the leak guard.
+checker, the tests with branch coverage and the leak guard.
 
 Install the leak-guard git hooks:
 
