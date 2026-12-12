@@ -1,9 +1,8 @@
 """The report schema: metric estimates for each system, subset and scenario of an evaluation."""
 
-import re
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, model_validator
 
 from redgreen_lm.common.records import (
     STRICT_CONFIG,
@@ -11,6 +10,7 @@ from redgreen_lm.common.records import (
     Name,
     NonNegInt,
     Record,
+    RelativePath,
     SystemSpec,
     Track,
     tuple_from_list,
@@ -75,35 +75,19 @@ class Estimate(BaseModel):
         return self
 
 
-_DRIVE = re.compile(r"^[A-Za-z]:")
-_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-
-
 class InputFile(BaseModel):
     """A file the report was computed from, by its path relative to the run folder.
 
     Attributes:
-        path: Relative POSIX path with no empty, ``.`` or ``..`` segments and no control
-            characters.
+        path: Relative POSIX path under the ``RelativePath`` rules (normalised, NFC, no
+            control characters, length-limited).
         sha256: Content id of the file's bytes, as ``file_sha256`` returns it.
     """
 
     model_config = STRICT_CONFIG
 
-    path: Name
+    path: RelativePath
     sha256: ContentId
-
-    @field_validator("path")
-    @classmethod
-    def _check_path(cls, path: str) -> str:
-        """Reject absolute, Windows-style and non-normalised paths and control characters."""
-        if _CONTROL.search(path):
-            raise ValueError(f"path {path!r} contains a control character")
-        if "\\" in path or _DRIVE.match(path):
-            raise ValueError(f"path {path!r} is not a POSIX path")
-        if any(segment in ("", ".", "..") for segment in path.split("/")):
-            raise ValueError(f"path {path!r} is not a normalised relative path")
-        return path
 
 
 class ReportRow(BaseModel):

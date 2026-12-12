@@ -8,7 +8,7 @@ from typing import Any, Literal, get_args
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from record_samples import (
     all_records,
     generation,
@@ -26,6 +26,7 @@ from redgreen_lm.common.records import (
     GenerationParams,
     GenerationRecord,
     Record,
+    RelativePath,
     ScoreRecord,
     SystemSpec,
     TaskRecord,
@@ -517,3 +518,42 @@ def test_ids_work_for_new_record_kinds() -> None:
     assert NoteRecord.model_validate_json(note.model_dump_json()) == note
     with pytest.raises(ValidationError, match="content id mismatch"):
         NoteRecord(text="hello", id=OTHER_ID)
+
+
+PATHS: TypeAdapter[str] = TypeAdapter(RelativePath)
+LONGEST_PATH = "/".join(["x" * 255] * 3 + ["x" * 254, "x"])  # exactly 1024 bytes
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        *("a", "a/b.txt", "a..b/.hidden", "ab:c", "\u00e9t\u00e9/x", "A/a", "-x", "a b"),
+        *("x" * 255, LONGEST_PATH, "\u00e9" * 127),
+    ],
+)
+def test_good_relative_paths(path: str) -> None:
+    assert PATHS.validate_python(path) == path
+
+
+@pytest.mark.parametrize(
+    ("path", "message"),
+    [
+        ("", "at least 1 character"),
+        *((p, "not a normalised") for p in ("/a", "a/", "a//b", ".", "./a", "a/./b", "..", "a/..")),
+        *((p, "not a POSIX path") for p in ("a\\b", "C:/a", "c:a")),
+        *((f"a{c}b", "control character") for c in ("\x00", "\n", "\x1f", "\x7f", "\x80")),
+        *((f"a{c}b", "control character") for c in ("\x9f", "\u200e", "\u200f", "\u202a")),
+        *((f"a{c}b", "control character") for c in ("\u202e", "\u2066", "\u2069")),
+        *((f"a{c}b", "control character") for c in ("\u061c", "\u200b", "\u200d", "\ufeff")),
+        *((f"a{c}b", "control character") for c in ("\u2028", "\u2029")),
+        ("x" * 256, "longer than"),
+        ("\u00e9" * 128, "longer than"),  # 256 UTF-8 bytes in one segment
+        (LONGEST_PATH + "x", "longer than"),
+        ("a\ud800", "valid string"),
+        ("e\u0301", "normal form NFC"),  # decomposed; NFC is "\u00e9"
+        ("\u212b", "normal form NFC"),  # the Angstrom sign normalises to another code point
+    ],
+)
+def test_bad_relative_paths(path: str, message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        PATHS.validate_python(path)
