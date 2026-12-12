@@ -61,10 +61,12 @@ A pull request that changes a sensitive path waits for the maintainer's `owner-a
 label. Sensitive paths are `.github/`, the leak guard and its hooks, `.gitignore` and
 `.gitattributes` files at any depth, the `Makefile`, the licence files, the evaluation
 protocol, the sandbox package and the redaction code; the exact list is in
-`.github/workflows/pull-request-gates.yml`. The label is removed automatically when new commits
-are pushed, including a merge of `main`, so the maintainer applies it again after each push.
-Only the act of adding that label passes the check: adding or removing any other label on such a
-pull request fails it until the label is removed and added again.
+`.github/workflows/pull-request-gates.yml`. Only the act of adding that label passes the check,
+and only for the commit the pull request had at that moment. Each of these removes the label:
+new commits (including a merge of `main`), opening or reopening the pull request, and adding or
+removing any other label. The maintainer then adds it again. A label added within seconds of
+another such change can be removed by the check that the change started; add it again, on its
+own, once that check has finished.
 
 The `review` check is a required commit status that the maintainer sets after reviewing the
 pull request. You do not need to do anything for it.
@@ -72,6 +74,33 @@ pull request. You do not need to do anything for it.
 Pull requests are merged by squash, so `main` gets one commit per pull request, named after
 the pull request title. Give the title a conventional subject, as for commits. The leak guard
 checks the title too (the `pr-title` check).
+
+## Repository settings
+
+The branch rules and the Actions policy that the checks above depend on are kept in the
+repository as the request bodies of GitHub's REST API:
+
+- `.github/rulesets/main.json` is the ruleset for the default branch: changes only through pull
+  requests, squash merges only, a linear history, no force pushes or deletion, and the nine
+  required checks (eight from GitHub Actions and the `review` status). Nobody can bypass it.
+- `.github/rulesets/allow-pull-request-gates.json` is the repository's Actions policy. The
+  `sensitive-paths` and `pr-title` checks run on `pull_request_target`, so that they always run
+  from the default branch and a pull request cannot change the check that gates it. GitHub
+  blocks that trigger on public repositories by default. The policy allows it for those two
+  workflow files only. Without it, neither check starts, both stay missing, and no pull request
+  can be merged.
+
+The files describe what is applied. A change to them goes through a pull request like any
+other, and the maintainer applies it once that pull request is merged. To set them up on a
+repository that has neither yet:
+
+```sh
+gh api --method POST repos/OWNER/REPO/rulesets --input .github/rulesets/main.json
+gh api --method POST repos/OWNER/REPO/actions/policies --input .github/rulesets/allow-pull-request-gates.json
+```
+
+A gate run that GitHub refused to start, for example before the policy existed, cannot be
+re-run. Close and reopen the pull request, or push to it, to start the checks again.
 
 ## The leak guard
 
