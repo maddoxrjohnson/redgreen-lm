@@ -1,0 +1,23 @@
+name: Install gitleaks
+description: Download the pinned gitleaks release, check its SHA-256 and put it on the PATH.
+
+# A local action is read from the checked-out tree. In the pr-title workflow that is
+# the default branch, so a pull request cannot change how gitleaks is installed there.
+
+runs:
+  using: composite
+  steps:
+    - name: Install gitleaks
+      shell: bash
+      env:
+        # Tool pins. The names avoid the prefix that gitleaks reads as settings.
+        PIN_GITLEAKS_VERSION: "8.30.1"
+        PIN_GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+      run: |
+        archive="gitleaks_${PIN_GITLEAKS_VERSION}_linux_x64.tar.gz"
+        curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$archive" \
+          "https://github.com/gitleaks/gitleaks/releases/download/v${PIN_GITLEAKS_VERSION}/$archive"
+        echo "${PIN_GITLEAKS_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+        mkdir "$RUNNER_TEMP/gitleaks"
+        tar --extract --gzip --file "$RUNNER_TEMP/$archive" --directory "$RUNNER_TEMP/gitleaks" gitleaks
+        echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"

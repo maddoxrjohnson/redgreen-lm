@@ -33,7 +33,8 @@ make check
 ```
 
 `make` with no target lists the available targets. `make check` runs the linter, the type
-checker, the tests with branch coverage and the leak guard.
+checker, the tests with branch coverage, a packaging smoke test, a dependency audit and the
+leak guard. Continuous integration runs the same checks on every pull request.
 
 Install the leak-guard git hooks:
 

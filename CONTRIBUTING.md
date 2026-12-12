@@ -26,16 +26,24 @@ Run all checks before you open a pull request:
 make check
 ```
 
-This runs `ruff` (lint and formatting), `mypy` in strict mode, the tests with branch coverage
-and the leak guard. The coverage floor applies to `make test`; a plain `uv run pytest` on a
-single test does not measure coverage. `make format` applies the formatter and safe lint fixes. `make` with no
-target lists every target.
+This runs `ruff` (lint and formatting), `mypy` in strict mode, the tests with branch coverage,
+a smoke test that builds the package and imports it from the wheel, an audit of the locked
+dependencies and the leak guard. The coverage floor applies to `make test`; a plain
+`uv run pytest` on a single test does not measure coverage. `make format` applies the formatter
+and safe lint fixes. `make` with no target lists every target.
+
+`make smoke` may need network access, because building the package resolves its build
+dependencies. `make audit` needs network access and a uv version with the `audit` command
+(0.12.17 or later; the command is still a preview feature).
 
 ## Commits
 
 - Use a conventional subject: `feat:`, `fix:`, `chore:`, `docs:`, `test:` or `refactor:`.
 - Commit with your GitHub no-reply e-mail address (`<id>+<username>@users.noreply.github.com`).
   The guard rejects commits whose author or committer address is anything else.
+- Switch on "Keep my email addresses private" in your GitHub e-mail settings. GitHub writes
+  your account e-mail address into the test merge commit that CI checks and into the squash
+  commit, and the guard rejects any address but the no-reply one.
 - Do not add co-author trailers or lines crediting a tool. The guard rejects co-author
   trailers and common attribution lines.
 
@@ -43,6 +51,27 @@ target lists every target.
 
 Keep pull requests small and focused on one change. Changes to shared files such as
 `pyproject.toml`, `uv.lock` or the guard policy are easier to review in their own pull request.
+
+Continuous integration runs the `make` targets above on every pull request, with Python 3.12,
+and scans the tree and the full history with the leak guard. For a pull request, the guard and
+its policy are taken from the default branch, not from the pull request. A change to
+`tools/guard/` therefore applies to later pull requests, not to the one that makes it.
+
+A pull request that changes a sensitive path waits for the maintainer's `owner-approved`
+label. Sensitive paths are `.github/`, the leak guard and its hooks, `.gitignore` and
+`.gitattributes` files at any depth, the `Makefile`, the licence files, the evaluation
+protocol, the sandbox package and the redaction code; the exact list is in
+`.github/workflows/pull-request-gates.yml`. The label is removed automatically when new commits
+are pushed, including a merge of `main`, so the maintainer applies it again after each push.
+Only the act of adding that label passes the check: adding or removing any other label on such a
+pull request fails it until the label is removed and added again.
+
+The `review` check is a required commit status that the maintainer sets after reviewing the
+pull request. You do not need to do anything for it.
+
+Pull requests are merged by squash, so `main` gets one commit per pull request, named after
+the pull request title. Give the title a conventional subject, as for commits. The leak guard
+checks the title too (the `pr-title` check).
 
 ## The leak guard
 

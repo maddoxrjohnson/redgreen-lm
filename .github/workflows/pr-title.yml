@@ -1,0 +1,50 @@
+name: pr-title
+
+# Required check on the default branch: runs the leak guard over the pull request title, which
+# becomes the commit subject on the default branch when the pull request is squash merged.
+#
+# The trigger is pull_request_target on purpose: the workflow then runs from, and checks out,
+# the copy on the default branch, so a pull request cannot change the check that gates it. That
+# is safe only because no code from the pull request is checked out or run here. The title is
+# passed through the environment and stdin only, and never printed. Keep it that way.
+
+on:
+  pull_request_target:
+    # "edited" covers a change of title.
+    types: [opened, reopened, synchronize, edited]
+
+permissions: {}
+
+# The job has no side effects, so a newer run may cancel an older one. That keeps a result for
+# an older title from landing after the result for the current one.
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  pr-title:
+    name: pr-title
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install gitleaks
+        # Read from the default branch checked out above.
+        uses: ./.github/actions/install-gitleaks
+
+      - name: Scan the pull request title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          printf '%s\n' "$TITLE" |
+            python3 -I tools/guard/repo_guard.py text --label "pull request title"
