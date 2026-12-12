@@ -8,10 +8,13 @@ record can recompute an unkeyed hash.
 """
 
 import copy
+import re
+import unicodedata
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, Self, final
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     BeforeValidator,
     ConfigDict,
@@ -32,6 +35,41 @@ Name = Annotated[str, StringConstraints(min_length=1)]
 
 NonNegInt = Annotated[int, Field(ge=0)]
 NonNegFloat = Annotated[float, Field(ge=0)]
+
+_DRIVE = re.compile(r"^[A-Za-z]:")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]")
+MAX_PATH_BYTES = 1024
+MAX_SEGMENT_BYTES = 255
+
+
+def _check_relative_path(path: str) -> str:
+    """Reject absolute, Windows-style, non-normalised, overlong and ambiguous paths."""
+    if _CONTROL.search(path):
+        raise ValueError(f"path {path!r} contains a control character")
+    if "\\" in path or _DRIVE.match(path):
+        raise ValueError(f"path {path!r} is not a POSIX path")
+    segments = path.split("/")
+    if any(segment in ("", ".", "..") for segment in segments):
+        raise ValueError(f"path {path!r} is not a normalised relative path")
+    sizes = [len(segment.encode("utf-8")) for segment in segments]  # str rejects surrogates
+    if sum(sizes) + len(sizes) - 1 > MAX_PATH_BYTES or max(sizes) > MAX_SEGMENT_BYTES:
+        raise ValueError(
+            f"path {path!r} is longer than {MAX_PATH_BYTES} bytes or has a "
+            f"segment longer than {MAX_SEGMENT_BYTES} bytes"
+        )
+    if not unicodedata.is_normalized("NFC", path):
+        raise ValueError(f"path {path!r} is not in Unicode normal form NFC")
+    return path
+
+
+RelativePath = Annotated[str, StringConstraints(min_length=1), AfterValidator(_check_relative_path)]
+"""A relative POSIX path, compared exactly (case-sensitive, as on Linux).
+
+It has no empty, ``.`` or ``..`` segments (so no leading or trailing ``/``), no backslash or
+drive letter, no C0 or C1 control characters, no bidirectional formatting, zero-width or
+byte-order-mark characters, and no Unicode line or paragraph separators. It is in
+Unicode normal form NFC, at most 1024 UTF-8 bytes long, with segments of at most 255.
+"""
 
 
 def tuple_from_list(value: object) -> object:
