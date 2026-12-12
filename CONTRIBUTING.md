@@ -28,13 +28,16 @@ make check
 
 This runs `ruff` (lint and formatting), `mypy` in strict mode, the tests with branch coverage,
 a smoke test that builds the package and imports it from the wheel, an audit of the locked
-dependencies and the leak guard. The coverage floor applies to `make test`; a plain
-`uv run pytest` on a single test does not measure coverage. `make format` applies the formatter
-and safe lint fixes. `make` with no target lists every target.
+dependencies and the leak guard. The coverage floor applies to `make test`: once to the combined
+total and once to each core area on its own (`CORE_AREAS` in the `Makefile`), so well-covered code
+cannot hide a weak area. A plain `uv run pytest` on a single test does not measure coverage.
+`make format` applies the formatter and safe lint fixes. `make` with no target lists every
+target.
 
-`make smoke` may need network access, because building the package resolves its build
-dependencies. `make audit` needs network access and a uv version with the `audit` command
-(0.12.17 or later; the command is still a preview feature).
+`make smoke` may need network access: it builds the package and installs it in a clean
+environment, resolving the build and runtime dependencies afresh rather than from the lockfile,
+as a user's install would. `make audit` needs network access and a uv version with the `audit`
+command (0.12.17 or later; the command is still a preview feature).
 
 ## Commits
 

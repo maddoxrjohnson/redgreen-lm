@@ -17,7 +17,9 @@ classifiers = [
     "Topic :: Software Development :: Testing",
     "Typing :: Typed",
 ]
-dependencies = []
+dependencies = [
+    "pydantic>=2.14.4,<3",
+]
 
 [project.urls]
 Repository = "https://github.com/maddoxrjohnson/redgreen-lm"
@@ -29,6 +31,8 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "coverage>=7.10",
+    "hypothesis>=6.173.2",
     "mypy>=2.4.1",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
@@ -71,6 +75,12 @@ python_version = "3.12"
 strict = true
 files = ["src", "tools", "tests"]
 mypy_path = "src"
+plugins = ["pydantic.mypy"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -85,3 +95,5 @@ patch = ["subprocess"]
 [tool.coverage.report]
 fail_under = 85
 show_missing = true
+# Report modules no test imports even in a folder without __init__.py, so they count as missed.
+include_namespace_packages = true
