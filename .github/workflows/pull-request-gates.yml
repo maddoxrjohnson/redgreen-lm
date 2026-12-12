@@ -1,21 +1,20 @@
-name: pull-request-gates
+name: sensitive-paths
 
-# Two required checks on the default branch:
-# - sensitive-paths fails while a pull request changes a sensitive path and does not carry the
-#   owner-approved label. New commits remove the label, so it approves only what was reviewed.
-# - pr-title runs the leak guard over the pull request title, which becomes the commit subject
-#   on the default branch when the pull request is squash merged.
+# Required check on the default branch: fails while a pull request changes a sensitive path and
+# does not carry the owner-approved label. New commits remove the label, so it approves only
+# what was reviewed. The pull request title has its own check in pr-title.yml.
 #
 # The trigger is pull_request_target on purpose: the workflow then runs from, and checks out,
-# the copy on the default branch, so a pull request cannot change the checks that gate it. That
+# the copy on the default branch, so a pull request cannot change the check that gates it. That
 # is safe only because no code from the pull request is checked out or run here. Its head
 # commit is fetched as data, to list the paths it changes. Keep it that way.
 
 on:
   pull_request_target:
-    # "edited" covers a change of title or target branch; the label events re-run the check
-    # when the label is added or removed.
-    types: [opened, reopened, synchronize, edited, labeled, unlabeled]
+    # No "edited": the author can raise it at will, and the result does not depend on the title,
+    # the body or the target branch (the diff is always taken against the default branch). The
+    # label events re-run the check when the label is added or removed.
+    types: [opened, reopened, synchronize, labeled, unlabeled]
 
 permissions: {}
 
@@ -67,12 +66,13 @@ jobs:
             ':(glob)src/redgreen_lm/common/redact*'
             ':(glob)src/redgreen_lm/common/redact*/**'
           )
-          # Only a label or edit event may count the label as approval. New commits, or a
-          # reopened pull request, have not been reviewed: the label is removed, and the job
-          # fails if that does not work. The label state comes from the event, so a label or
-          # edit event raised within seconds of a push can still see the old label.
+          # Only a label event may count the label as approval. New commits, or a reopened
+          # pull request, have not been reviewed: the label is removed, and the job fails if
+          # that does not work. The label state comes from the event, so a label event raised
+          # within seconds of a push can still see the old label; only users who can label
+          # pull requests can raise one.
           case "$ACTION" in
-            labeled | unlabeled | edited)
+            labeled | unlabeled)
               approved="$LABELED"
               ;;
             *)
@@ -101,27 +101,3 @@ jobs:
           fi
           echo "::error::This pull request changes a sensitive path. It needs the owner-approved label."
           exit 1
-
-  pr-title:
-    # The title is passed through the environment and stdin only, and never printed.
-    name: pr-title
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - name: Check out the default branch
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install gitleaks
-        # Read from the default branch checked out above.
-        uses: ./.github/actions/install-gitleaks
-
-      - name: Scan the pull request title
-        env:
-          TITLE: ${{ github.event.pull_request.title }}
-        run: |
-          printf '%s\n' "$TITLE" |
-            python3 -I tools/guard/repo_guard.py text --label "pull request title"

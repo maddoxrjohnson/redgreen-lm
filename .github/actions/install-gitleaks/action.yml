@@ -1,7 +1,7 @@
 name: Install gitleaks
 description: Download the pinned gitleaks release, check its SHA-256 and put it on the PATH.
 
-# A local action is read from the checked-out tree. In the pull request gates workflow that is
+# A local action is read from the checked-out tree. In the pr-title workflow that is
 # the default branch, so a pull request cannot change how gitleaks is installed there.
 
 runs:
