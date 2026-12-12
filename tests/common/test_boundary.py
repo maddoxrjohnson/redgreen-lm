@@ -77,6 +77,18 @@ def test_shared_packages_never_import_track_packages(package: str) -> None:
         assert not track_imports, f"{path} imports {sorted(track_imports)}"
 
 
+@pytest.mark.parametrize("package", [p for p in SHARED if p != "common"])
+def test_shared_packages_import_only_common(package: str) -> None:
+    if not (PACKAGE_ROOT / package).is_dir():
+        pytest.skip(f"redgreen_lm.{package} does not exist yet")
+    for path, names in redgreen_imports(package).items():
+        allowed = ("common", package)
+        outside = {
+            n for n in names if n != "redgreen_lm" and not any(within(n, a) for a in allowed)
+        }
+        assert not outside, f"{path} imports {sorted(outside)}"
+
+
 def test_imported_modules_resolves_imports() -> None:
     source = (
         "import json, redgreen_lm.common.hashing\n"
