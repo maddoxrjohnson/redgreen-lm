@@ -45,6 +45,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ACTION: ${{ github.event.action }}
+          EVENT_LABEL: ${{ github.event.label.name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           LABELED: ${{ contains(github.event.pull_request.labels.*.name, 'owner-approved') }}
@@ -66,20 +67,42 @@ jobs:
             ':(glob)src/redgreen_lm/common/redact*'
             ':(glob)src/redgreen_lm/common/redact*/**'
           )
-          # Only a label event may count the label as approval. New commits, or a reopened
-          # pull request, have not been reviewed: the label is removed, and the job fails if
-          # that does not work. The label state comes from the event, so a label event raised
-          # within seconds of a push can still see the old label; only users who can label
-          # pull requests can raise one.
+          # Prints "<head commit> <true|false>": the pull request's head and whether it
+          # carries the label now, read from the API rather than from the event.
+          live_state() {
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+              --jq '"\(.head.sha) \(any(.labels[]; .name == "owner-approved"))"'
+          }
+          # Only adding the owner-approved label counts as approval, and only while the
+          # pull request still has the head the event names and still carries the label.
+          # That rules out a stale event, a re-run of an old run, and a label added just
+          # before a push. Any other label event is not an approval and leaves the label
+          # alone: on a pull request that changes a sensitive path, the owner then removes
+          # and adds owner-approved again. New commits, or a reopened pull request, have not
+          # been reviewed: the label is removed, and the job fails if it is still there.
+          approved=false
           case "$ACTION" in
             labeled | unlabeled)
-              approved="$LABELED"
+              if [[ "$ACTION" == labeled && "$EVENT_LABEL" == owner-approved ]]; then
+                read -r live_head live_labeled < <(live_state)
+                if [[ "$live_head" == "$HEAD_SHA" && "$live_labeled" == true ]]; then
+                  approved=true
+                else
+                  echo "The head or the label changed since this event: not approved."
+                fi
+              fi
               ;;
             *)
-              approved=false
               if [[ "$LABELED" == true ]]; then
-                gh api --silent --method DELETE \
-                  "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels/owner-approved"
+                # A second run for a quick second push may find the label already gone.
+                if ! gh api --silent --method DELETE \
+                  "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels/owner-approved"; then
+                  read -r _ live_labeled < <(live_state)
+                  if [[ "$live_labeled" != false ]]; then
+                    echo "::error::Could not remove the owner-approved label."
+                    exit 1
+                  fi
+                fi
                 echo "Removed the owner-approved label: new commits need a new approval."
               fi
               ;;

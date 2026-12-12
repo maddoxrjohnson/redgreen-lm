@@ -63,6 +63,8 @@ label. Sensitive paths are `.github/`, the leak guard and its hooks, `.gitignore
 protocol, the sandbox package and the redaction code; the exact list is in
 `.github/workflows/pull-request-gates.yml`. The label is removed automatically when new commits
 are pushed, including a merge of `main`, so the maintainer applies it again after each push.
+Only the act of adding that label passes the check: adding or removing any other label on such a
+pull request fails it until the label is removed and added again.
 
 The `review` check is a required commit status that the maintainer sets after reviewing the
 pull request. You do not need to do anything for it.
