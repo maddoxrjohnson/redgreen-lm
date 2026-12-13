@@ -304,6 +304,9 @@ def test_serve_replies_runner_error_after_cleaning_up(
 @pytest.fixture(scope="module")
 def unshare() -> None:
     if not shutil.which("unshare") or subprocess.run([*UNSHARE, "true"]).returncode != 0:
+        # Set where namespaces are known to be enabled, so the tests cannot skip quietly there.
+        if os.environ.get("REQUIRE_USERNS") == "1":
+            pytest.fail("REQUIRE_USERNS is set, but user and PID namespaces are not available")
         pytest.skip("unshare or user and PID namespaces are not available")
 
 
