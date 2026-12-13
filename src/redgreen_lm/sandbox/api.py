@@ -311,6 +311,11 @@ class Sandbox(Protocol):
     - re-validate each job at the boundary from its JSON
       (``SandboxJob.model_validate_json(job.model_dump_json())``) and use only that copy,
       since dict fields cannot be frozen;
+    - run each job with no network;
+    - run each job on a read-only root, with only the workspace and temporary locations
+      writable;
+    - run each job with no capabilities and no way to gain privileges (``no_new_privs``);
+    - run each job as a non-root user;
     - run each job with stdin from ``/dev/null`` and no inherited file descriptors besides
       stdout and stderr;
     - after each job, kill every process it started, including ones that left its process
@@ -319,6 +324,9 @@ class Sandbox(Protocol):
       between jobs, so repeat runs are independent;
     - let nothing from the host environment, and no secret, reach a job;
     - collect outputs only as ``SandboxResult`` describes.
+
+    Running each job in a fresh container that is destroyed afterwards meets the rules on
+    killing every process and wiping every writable location.
     """
 
     def run(self, jobs: Sequence[SandboxJob]) -> list[SandboxResult]:
