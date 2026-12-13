@@ -2,11 +2,13 @@
 
 Each container starts from a pinned image id (never a tag) and is removed after its job, best
 effort: a failed removal leaves a labelled container behind. It has no network, a read-only
-root, no capabilities or way to gain privileges, a non-root user, a private ``/sandbox``
-tmpfs, and memory, process and CPU limits. No host environment, mount or secret reaches a
-job; Docker still provides read-only ``/etc/resolv.conf``, ``/etc/hosts`` and
-``/etc/hostname``. The host writes the job and reads the one reply line under a watchdog, so
-a container that never reads or never answers cannot hang the host.
+root, no way to gain privileges, a private ``/sandbox`` tmpfs owned by the job's user, and
+memory, process and CPU limits. Its runner is root with only the SETUID and SETGID
+capabilities, which it needs to run the job as a non-root user with none. No host
+environment, mount or secret reaches a job; Docker still provides read-only
+``/etc/resolv.conf``, ``/etc/hosts`` and ``/etc/hostname``. The host writes the job and reads
+the one reply line under a watchdog, so a container that never reads or never answers cannot
+hang the host.
 
 The host never makes up a job outcome: every outcome comes from the runner's reply, and any
 doubt becomes a result with ``error`` set, which never counts as one. A container that gave
@@ -95,8 +97,8 @@ def container_argv(
     return [
         *docker, "run", "-i", "--name", name, "--label", LABEL, "--pull", "never",
         "--init=false", "--cgroupns", "private", "--runtime", runtime, "--network", "none",
-        "--read-only", "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges", "--user", "10001:10001", "--ipc", "none",
+        "--read-only", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID",
+        "--security-opt", "no-new-privileges", "--user", "0:0", "--ipc", "none",
         "--tmpfs", tmpfs, "--memory", f"{memory}m", "--memory-swap", f"{memory}m",
         "--pids-limit", str(limits.processes + 1), "--cpus", f"{cpus:.2f}",
         "--ulimit", "core=0", "--ulimit", "msgqueue=0", "--ulimit", "nofile=1024",

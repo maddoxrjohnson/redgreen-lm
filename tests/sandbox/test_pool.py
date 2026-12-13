@@ -27,8 +27,8 @@ def expected(disk: str, memory: str, pids: str, cpus: str) -> list[str]:
     return [
         "run", "-i", "--name", NAME, "--label", "redgreen-lm.sandbox=1", "--pull", "never",
         "--init=false", "--cgroupns", "private", "--runtime", "runc", "--network", "none",
-        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--user", "10001:10001", "--ipc", "none",
+        "--read-only", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID",
+        "--security-opt", "no-new-privileges", "--user", "0:0", "--ipc", "none",
         "--tmpfs", f"/sandbox:size={disk}m,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700",
         "--memory", f"{memory}m", "--memory-swap", f"{memory}m", "--pids-limit", pids,
         "--cpus", cpus, "--ulimit", "core=0", "--ulimit", "msgqueue=0",
