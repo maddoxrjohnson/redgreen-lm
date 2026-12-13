@@ -57,7 +57,8 @@ NAME = re.compile(r"rg-sbx-[0-9a-f]{16}")
 """The pattern of a generated container name."""
 _ID = re.compile(r"sha256:[0-9a-f]{64}")
 _CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
-_RUNTIME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+RUNTIMES = frozenset({"runc", "runsc"})
+"""The only container runtimes allowed: the default, and gVisor when Docker lists it."""
 _KEY_NAME = "rg-sbx-" + "0" * 16
 _REPLY_KEYS = frozenset(SandboxResult.model_fields) - {"job_id"}
 _RESOLVE_LOCK = threading.Lock()
@@ -81,14 +82,14 @@ def container_argv(
     buffers holds the job, the runner and the ``/sandbox`` tmpfs, so files the job writes count
     against it, and the job may use whatever part of the runner's share the runner does not.
     Raises ValueError unless ``image_id`` is ``sha256:`` and 64 hex digits, ``name`` is
-    generated and ``runtime`` is a plain runtime name.
+    generated and ``runtime`` is in ``RUNTIMES``.
     """
     if not _ID.fullmatch(image_id):
         raise ValueError(f"not an image id: {image_id[:100]!r}")
     if not NAME.fullmatch(name):
         raise ValueError(f"not a sandbox container name: {name[:100]!r}")
-    if not _RUNTIME.fullmatch(runtime):
-        raise ValueError(f"not a runtime name: {runtime[:100]!r}")
+    if runtime not in RUNTIMES:
+        raise ValueError(f"not an allowed runtime: {runtime[:100]!r}")
     memory = limits.memory_mb + RUNNER_MB + math.ceil(2 * limits.output_bytes / 1_048_576)
     tmpfs = f"/sandbox:size={limits.disk_mb}m,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700"
     return [
@@ -201,8 +202,8 @@ class DockerSandbox:
     ``close``: with ``spares`` above 0, call ``close`` or use the sandbox as a context manager,
     or the spares keep running until this process exits. If ``run`` is interrupted, jobs not
     yet started never start, and jobs already running finish under their watchdog, their
-    containers removed as usual. The ``runtime`` is ``runc`` or another runtime Docker lists,
-    such as ``runsc`` (gVisor).
+    containers removed as usual. The ``runtime`` is ``runc``, or ``runsc`` (gVisor) when Docker
+    lists it; any other runtime is refused, since it may weaken isolation or add devices.
     """
 
     def __init__(
@@ -223,7 +224,7 @@ class DockerSandbox:
             raise ValueError(f"need 1 <= workers <= CPUs and 0 <= spares <= workers: {workers}")
         self._cpus, self._docker, self._resolve = cpus, tuple(docker), resolve
         self._workers, self._max_spares, self._runtime = workers, spares, runtime
-        if not _RUNTIME.fullmatch(runtime) or (runtime != "runc" and not self._listed(runtime)):
+        if runtime not in RUNTIMES or (runtime != "runc" and not self._listed(runtime)):
             raise ValueError(f"runtime {runtime[:100]!r} is not available")
         self._lock = threading.Lock()
         self._spares: list[tuple[tuple[str, ...], _Container]] = []

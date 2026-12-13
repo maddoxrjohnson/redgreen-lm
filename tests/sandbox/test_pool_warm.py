@@ -218,11 +218,14 @@ def test_the_sweep_removes_only_stopped_containers_once(log: Path, monkeypatch: 
     assert [call[0] for call in calls(log, sweep=True)].count("ps") == 1
 
 
-def test_the_runtime_must_be_listed_by_docker(log: Path, monkeypatch: MP) -> None:
+def test_the_runtime_is_runc_or_a_listed_runsc(log: Path, monkeypatch: MP) -> None:
     sandbox(runtime="runc")
-    for bad in ("Runsc", "-x", "a" * 33, ""):
+    monkeypatch.setenv("FAKE_DOCKER_INFO", '{"runc": {}, "runsc": {}, "nvidia": {}, "kata": {}}')
+    for bad in ("nvidia", "kata", "Runsc", "-x", ""):  # listed or not, only runc and runsc
         with pytest.raises(ValueError, match="runtime"):
             sandbox(runtime=bad)
+        with pytest.raises(ValueError, match="runtime"):
+            pool.container_argv((), pool._KEY_NAME, ID, job("x").limits, cpus=1.0, runtime=bad)
     assert calls(log) == []
     for info in ('{"runc": {}}', "not json", '["runsc"]', '!{"runsc": {}}'):
         monkeypatch.setenv("FAKE_DOCKER_INFO", info)
