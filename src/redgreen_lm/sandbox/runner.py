@@ -1,36 +1,57 @@
 """The runner that executes one sandbox job inside its container.
 
-It is copied into the sandbox image and will be the container's entrypoint, run as
-``python3 -I -S runner.py``, so it uses the Python standard library only: the image does not
-contain this package or its dependencies, and nothing the job can write may be imported.
+It is copied into the sandbox image and is the container's entrypoint, run as
+``python3 -I -S runner.py`` and as PID 1, so it uses the Python standard library only: the image
+does not contain this package or its dependencies, and nothing the job can write may be
+imported. It reads one job as a JSON line from stdin, runs it, writes one JSON reply line to
+stdout and exits; the host then destroys the container.
 
 It trusts nothing it reads, not even a job the host has validated: it type-checks the job
 again, checks every path again and resolves each one beneath the workspace without following a
 symlink at any component. It starts the job's process with a fixed minimal environment, stdin
 from ``/dev/null``, no inherited file descriptors besides stdout and stderr, and per-process
-resource limits, and it caps what it keeps of the job's output. The wait loop and the
-entrypoint that runs one job and replies follow separately.
+resource limits, and it caps what it keeps of the job's output; the container's cgroup limits
+its memory and process count. The job is over once its main process has exited and no other
+process is left; at the deadline the runner kills every process in the container.
+
+The job runs as the runner's user, so it can lower the runner's resource limits or priority
+and force an error reply, or no reply; the host treats both as a sandbox error.
 """
 
+import argparse
 import contextlib
+import ctypes
 import dataclasses
 import errno
 import json
 import os
 import re
 import resource
+import selectors
+import signal
 import stat
 import subprocess
+import sys
+import time
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import BinaryIO
 
 FILE_MODE = 0o644
 DIR_MODE = 0o755
 MAX_PATH_BYTES = 1024
 MAX_SEGMENT_BYTES = 255
+MAX_JOB_BYTES = 67_108_864
+"""The longest job line the runner reads."""
+ROOT = Path("/sandbox")
+MEMORY_EVENTS = Path("/sys/fs/cgroup/memory.events")
+PROC = Path("/proc")
 PATH = "/usr/local/bin:/usr/bin:/bin"
 """The ``PATH`` of every job."""
+POLL_S = 0.05
+KILL_WAIT_S = 5.0
+"""How long the runner waits for killed processes to be gone, or for pipes to close."""
 READ_SIZE = 65_536
 DRAIN_BYTES = 1_048_576
 """The most bytes ``drain`` reads in one call, so a writer cannot hold the runner there."""
@@ -523,3 +544,227 @@ def read_oom_kills(path: Path) -> int | None:
         if key == "oom_kill":
             return int(value) if value.isascii() and value.isdigit() else None
     return None
+
+
+def reap() -> list[tuple[int, int]]:
+    """Reap every exited child, orphans included, and return their pids and statuses."""
+    reaped = []
+    with contextlib.suppress(ChildProcessError):
+        while (child := os.waitpid(-1, os.WNOHANG))[0]:
+            reaped.append(child)
+    return reaped
+
+
+def remaining_pids() -> list[int]:
+    """Return every process but the runner, zombies included, even one that left the session.
+
+    As PID 1 of its own PID namespace the runner sees exactly the container's processes.
+    """
+    me = os.getpid()
+    return [pid for pid in (int(n) for n in os.listdir(PROC) if n.isdigit()) if pid != me]
+
+
+def kill_everything() -> None:
+    """Kill every process in the container except the runner.
+
+    Raises:
+        RuntimeError: unless the runner is PID 1; anywhere else ``kill(-1)`` would kill
+            every process of the user.
+    """
+    if os.getpid() != 1:
+        raise RuntimeError("kill_everything is only safe as PID 1 of a container")
+    os.kill(-1, signal.SIGKILL)
+
+
+Status = tuple[int | None, int | None]
+
+
+def _reap_main(process: Process, status: Status | None) -> Status | None:
+    """Reap children; return the main process's exit status once it has been reaped."""
+    for pid, wait_status in reap():
+        if pid == process.pid and status is None:
+            status = process.reaped(wait_status)
+    return status
+
+
+def _drain_ready(selector: selectors.BaseSelector, timeout: float) -> None:
+    """Drain each registered pipe that is readable within ``timeout``; drop it at EOF."""
+    for key, _ in selector.select(timeout):
+        if drain(key.fd, key.data):
+            selector.unregister(key.fd)
+
+
+def _settle(process: Process, status: Status | None) -> Status | None:
+    """After the kill, wait a bounded time until no process is left; None if some remain."""
+    until = time.monotonic() + KILL_WAIT_S
+    while (status := _reap_main(process, status)) is None or remaining_pids():
+        if time.monotonic() >= until:
+            return None
+        time.sleep(POLL_S)
+    return status
+
+
+def _wait(
+    process: Process,
+    captures: Sequence[Capture],
+    deadline: float,
+    oom_base: int | None,
+    memory_events: Path,
+) -> tuple[Status | None, str | None]:
+    """Run the wait loop; return the main status (None if processes survived) and the cause."""
+    status: Status | None = None
+    cause: str | None = None
+    with selectors.DefaultSelector() as selector:
+        for fd, capture in zip((process.stdout, process.stderr), captures, strict=True):
+            selector.register(fd, selectors.EVENT_READ, capture)
+        while True:
+            _drain_ready(selector, POLL_S)
+            status = _reap_main(process, status)
+            oom = read_oom_kills(memory_events)
+            if cause is None and oom is not None and oom_base is not None and oom > oom_base:
+                cause = "oom_killed"
+            done = status is not None and not remaining_pids()
+            if time.monotonic() >= deadline:
+                # An end first seen after the deadline counts as late, even if it came before:
+                # a runner held up (by load, or by a job that lowered its priority) cannot tell.
+                cause = cause or "timed_out"
+                if not done:
+                    kill_everything()
+                    status = _settle(process, status)
+                break
+            if done:
+                break
+        # No job process is left, so each pipe is at EOF once drained, unless something else
+        # still holds a write end: the bound keeps that from holding the runner.
+        until = time.monotonic() + KILL_WAIT_S
+        while status is not None and selector.get_map() and time.monotonic() < until:
+            _drain_ready(selector, POLL_S)
+    return status, cause
+
+
+def run_job(
+    job: Job, workspace: Path, workspace_fd: int, *, memory_events: Path = MEMORY_EVENTS
+) -> dict[str, object]:
+    """Run the job in the workspace directory and return the reply.
+
+    The reply has the fields of ``SandboxResult`` except ``job_id``, which the host adds. The
+    job is over once its main process has exited and no other process is left; at the
+    deadline every process is killed. Outputs are collected only when no job process is left,
+    through ``workspace_fd``, the open workspace: the job may have moved or removed the path.
+    """
+    start = time.monotonic()
+    out, err = Capture(job.limits.output_bytes), Capture(job.limits.output_bytes)
+    reply: dict[str, object] = {"timed_out": False, "oom_killed": False}
+    # Before the spawn, so an OOM kill right at the start is not taken into the baseline.
+    oom_base = read_oom_kills(memory_events)
+    try:
+        process = spawn(job, workspace)
+    except (OSError, subprocess.SubprocessError):
+        return error_reply("spawn_error", start)
+    if isinstance(process, ExecFailed):
+        reply.update(exit_code=process.exit_code, signal=None)
+    else:
+        deadline = start + job.limits.timeout_s
+        try:
+            status, cause = _wait(process, (out, err), deadline, oom_base, memory_events)
+        finally:
+            process.close()
+        if status is None:
+            return error_reply("kill_failed", start)
+        reply["exit_code"], reply["signal"] = status
+        if cause is not None:
+            reply[cause] = True
+    reply.update(
+        stdout=out.text(),
+        stderr=err.text(),
+        stdout_truncated=out.truncated,
+        stderr_truncated=err.truncated,
+        duration_ms=_ms_since(start),
+    )
+    outputs, truncated, missing = collect_outputs(
+        workspace_fd, job.outputs, job.limits.output_file_bytes
+    )
+    reply.update(outputs=outputs, outputs_truncated=truncated, missing_outputs=missing)
+    return reply
+
+
+def _ms_since(start: float) -> float:
+    """Return the milliseconds since ``start`` on the monotonic clock."""
+    return round((time.monotonic() - start) * 1000, 3)
+
+
+def error_reply(name: str, start: float) -> dict[str, object]:
+    """Return the reply for a failure of the runner itself."""
+    return {"error": name, "duration_ms": _ms_since(start)}
+
+
+def serve(root: Path, stdin: BinaryIO, *, memory_events: Path = MEMORY_EVENTS) -> dict[str, object]:
+    """Read one job from ``stdin``, run it beneath ``root`` and return the reply; never raises."""
+    start = time.monotonic()
+    try:
+        data = stdin.readline(MAX_JOB_BYTES + 1)
+        if len(data) > MAX_JOB_BYTES:
+            raise ValueError("the job is too long")
+        job = parse_job(data)
+    except ValueError:  # json.JSONDecodeError and UnicodeDecodeError are ValueErrors
+        return error_reply("bad_job", start)
+    workspace = root / "work"
+    try:
+        for name in ("work", "tmp", "var-tmp"):
+            os.mkdir(root / name, DIR_MODE)
+        fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return error_reply("workspace_error", start)
+    try:
+        try:
+            write_files(fd, job.files, job.cwd)
+        except (OSError, ValueError):
+            return error_reply("workspace_error", start)
+        return run_job(job, workspace, fd, memory_events=memory_events)
+    except Exception:  # noqa: BLE001 - the host must always get a reply
+        # Best effort: no job process may outlive the reply.
+        with contextlib.suppress(Exception):
+            kill_everything()
+        return error_reply("runner_error", start)
+    finally:
+        os.close(fd)
+
+
+def _set_undumpable() -> None:
+    """Make the runner undumpable, so the job cannot ptrace it or read its memory."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run one job as PID 1 of a container and print the reply as one JSON line.
+
+    A bad command line exits 2 without a reply: the host, not the job, sets it, and the host
+    takes a missing or malformed reply line as a sandbox error.
+    """
+    # The kernel drops a signal sent to PID 1 from inside its namespace only if PID 1 has no
+    # handler for it, and Python installs one for SIGINT: a job's ``kill -INT 1`` would raise
+    # KeyboardInterrupt here. SIG_DFL, not SIG_IGN, which the job would inherit across exec.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    parser = argparse.ArgumentParser(description="Run one sandbox job read from stdin.")
+    parser.add_argument("--root", type=Path, default=ROOT, help="the writable sandbox folder")
+    args = parser.parse_args(argv)
+    if os.getpid() != 1:
+        print("runner: refusing to run unless PID 1 of a container", file=sys.stderr)
+        return 2
+    start = time.monotonic()
+    try:
+        _set_undumpable()
+        os.umask(0o022)
+    except OSError:
+        reply = error_reply("setup_error", start)
+    else:
+        reply = serve(args.root, sys.stdin.buffer)
+    print(json.dumps(reply, ensure_ascii=True), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

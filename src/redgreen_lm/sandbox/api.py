@@ -229,7 +229,9 @@ class SandboxResult(_Validated):
         oom_killed: The job's memory total was exceeded and processes were killed. When both
             this and ``timed_out`` happen, only the first cause is reported.
         error: Set when the sandbox itself failed (could not start, lost its worker); the
-            job's own failures are never errors.
+            job's own failures are never errors. A hostile job may still force an error (for
+            example by starving the worker), so an error never counts as a job outcome, such
+            as a passing test or a killed mutant.
         stdout: Standard output, decoded as UTF-8 with replacement by the worker.
         stderr: Standard error, decoded the same way.
         stdout_truncated: stdout was cut at ``limits.output_bytes``.
