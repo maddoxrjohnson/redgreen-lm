@@ -15,10 +15,13 @@ from typing import Any, BinaryIO
 from unittest import mock
 
 import pytest
+from fake_ids import job_user
 from test_runner_process import make_job, parsed
 
 from redgreen_lm.sandbox import runner
 from redgreen_lm.sandbox.api import SandboxJob, SandboxResult
+
+__all__ = ["job_user"]  # fixtures
 
 UNSHARE = ["unshare", "-rpf", "--mount-proc"]
 
@@ -321,10 +324,22 @@ def unshare() -> None:
         pytest.skip("unshare or user and PID namespaces are not available")
 
 
+# A user namespace of ``unshare -r`` maps only uid 0 and denies setgroups, so the runner's id
+# switches cannot run there; the prelude replaces them before ``main``.
+PID1 = """
+import contextlib, importlib.util, sys
+spec = importlib.util.spec_from_file_location("runner", sys.argv[1])
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+runner.as_job_user, runner.become_job_user = contextlib.nullcontext, lambda: None
+sys.exit(runner.main(sys.argv[2:]))
+"""
+
+
 def run_pid1(job: SandboxJob | bytes, root: Path) -> dict[str, Any]:
     data = job if isinstance(job, bytes) else job.model_dump_json().encode() + b"\n"
     root.mkdir()
-    argv = [*UNSHARE, sys.executable, "-I", "-S", runner.__file__, "--root", str(root)]
+    argv = [*UNSHARE, sys.executable, "-I", "-S", "-c", PID1, runner.__file__, "--root", str(root)]
     done = subprocess.run(
         argv, input=data, capture_output=True, timeout=60, check=True, start_new_session=True
     )

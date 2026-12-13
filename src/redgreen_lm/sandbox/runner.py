@@ -14,8 +14,17 @@ resource limits, and it caps what it keeps of the job's output; the container's 
 its memory and process count. The job is over once its main process has exited and no other
 process is left; at the deadline the runner kills every process in the container.
 
-The job runs as the runner's user, so it can lower the runner's resource limits or priority
-and force an error reply, or no reply; the host treats both as a sandbox error.
+The runner runs as root with only the SETUID and SETGID capabilities and no way to gain more;
+the job runs as uid and gid ``JOB_UID`` with no capabilities and no supplementary groups, so it
+cannot signal, trace, limit or reprioritise the runner. Without CAP_DAC_OVERRIDE root cannot
+enter the job's ``/sandbox``, and without CAP_KILL it cannot signal the job, so the runner sets
+its effective ids to the job's for each workspace access and for the kill, and only while no
+job process exists or to kill them all. Even while its effective uid is the job's, a job
+process cannot signal the runner or change its limits, since those need a matching real or
+saved uid, which stays 0; under runc the Linux kernel also refuses a change of the runner's
+priority or scheduling, since the runner keeps capabilities the job lacks. At worst such a
+change would make the runner slow, which the host sees as a sandbox error. Each change
+of its ids resets the runner's dumpable flag, so the runner clears it again.
 """
 
 import argparse
@@ -34,10 +43,12 @@ import subprocess
 import sys
 import time
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import BinaryIO
 
+JOB_UID = JOB_GID = 10001
+"""The uid and gid of the job's processes."""
 FILE_MODE = 0o644
 DIR_MODE = 0o755
 MAX_PATH_BYTES = 1024
@@ -372,16 +383,57 @@ def child_rlimits(limits: Limits) -> list[tuple[int, tuple[int, int]]]:
     ]
 
 
-def _preexec(rlimits: Sequence[tuple[int, tuple[int, int]]]) -> Callable[[], None]:
-    """Return the function the job's process runs before exec: limits and OOM priority."""
+@contextlib.contextmanager
+def as_job_user() -> Iterator[None]:
+    """Set the runner's effective gid and uid to the job's, then back to root.
+
+    Restoring the uid comes first, so the runner has its capabilities back before anything
+    else, and setting the gid back works whatever the real gid is. Each switch makes the runner
+    undumpable again. A failure to restore is raised, so the runner never goes on as if it were
+    root.
+    """
+    os.setresgid(-1, JOB_GID, -1)
+    try:
+        os.setresuid(-1, JOB_UID, -1)
+        try:
+            _set_undumpable()
+            yield
+        finally:
+            os.setresuid(-1, 0, -1)
+    finally:
+        os.setresgid(-1, 0, -1)
+        _set_undumpable()
+
+
+def become_job_user() -> None:
+    """Drop every supplementary group and set all of this process's ids to the job's.
+
+    Raises:
+        OSError: if a call fails.
+        RuntimeError: if any id, or the group list, is not the job's afterwards.
+    """
+    os.setgroups([])
+    os.setresgid(JOB_GID, JOB_GID, JOB_GID)
+    os.setresuid(JOB_UID, JOB_UID, JOB_UID)
+    if os.getresuid() != (JOB_UID,) * 3 or os.getresgid() != (JOB_GID,) * 3 or os.getgroups():
+        raise RuntimeError("the job's process did not get the job's ids")
+
+
+def _preexec(rlimits: Sequence[tuple[int, tuple[int, int]]], cwd: Path) -> Callable[[], None]:
+    """Return the function the job's process runs before exec: limits, OOM priority, ids, cwd."""
 
     def preexec() -> None:
         for which, value in rlimits:
             resource.setrlimit(which, value)
         # Only a bias: the job may lower its own value again, down to 0. Not writable on
-        # every host.
+        # every host. Before the ids change: the process then becomes undumpable and its
+        # ``/proc/self`` files belong to root.
         with contextlib.suppress(OSError), open("/proc/self/oom_score_adj", "w") as adj:
             adj.write("1000")
+        become_job_user()
+        # Here, not by Popen, which changes directory before this function runs, as root,
+        # which cannot search the job's workspace.
+        os.chdir(cwd)
 
     return preexec
 
@@ -437,12 +489,12 @@ def spawn(job: Job, workspace: Path) -> Process | ExecFailed:
     """Start the job's main process in the workspace.
 
     Only the failure to execute ``argv[0]`` is a result of the job (``ExecFailed``). Anything
-    else, such as a missing or unsearchable ``cwd``, a failed fork or pipe, or a failure in
-    the child before exec, is a failure of the sandbox and is raised.
+    else, such as a failed fork or pipe, or a failure in the child before exec (limits, ids,
+    or a missing or unsearchable ``cwd``), is a failure of the sandbox and is raised.
 
     Raises:
         OSError: if the process could not be started for any reason but ``argv[0]``.
-        subprocess.SubprocessError: if setting the limits in the child failed.
+        subprocess.SubprocessError: if anything the child does before exec failed.
     """
     cwd = workspace if job.cwd is None else workspace.joinpath(*split_relative(job.cwd))
     try:
@@ -453,15 +505,18 @@ def spawn(job: Job, workspace: Path) -> Process | ExecFailed:
             stderr=subprocess.PIPE,
             close_fds=True,
             start_new_session=True,
-            cwd=cwd,
+            cwd=None,
             env=child_env(job, workspace),
-            preexec_fn=_preexec(child_rlimits(job.limits)),
+            preexec_fn=_preexec(child_rlimits(job.limits), cwd),
         )
     except OSError as exc:
-        # Popen names the executable (the argv[0] string) in an exec failure, the cwd object
-        # as passed (a Path, never a str) in a chdir failure and nothing in other failures of
-        # the child. Telling them apart by type keeps an argv[0] that spells the cwd an exec
-        # failure.
+        # Popen names the executable (the argv[0] string) in an exec failure and nothing in
+        # other failures of the child; it changes no directory here, and the preexec function's
+        # failures are SubprocessErrors. The type check keeps any other OSError raised.
+        # EAGAIN is the process limit, which the kernel checks at exec for a process that
+        # changed its uid: the sandbox's limit, never the job's.
+        if exc.errno == errno.EAGAIN:
+            raise
         if isinstance(exc.filename, str) and exc.filename == job.argv[0]:
             return ExecFailed(exec_exit_code(exc))
         raise
@@ -573,7 +628,8 @@ def kill_everything() -> None:
     """
     if os.getpid() != 1:
         raise RuntimeError("kill_everything is only safe as PID 1 of a container")
-    os.kill(-1, signal.SIGKILL)
+    with as_job_user():  # the runner has no CAP_KILL
+        os.kill(-1, signal.SIGKILL)
 
 
 Status = tuple[int | None, int | None]
@@ -650,7 +706,8 @@ def run_job(
     The reply has the fields of ``SandboxResult`` except ``job_id``, which the host adds. The
     job is over once its main process has exited and no other process is left; at the
     deadline every process is killed. Outputs are collected only when no job process is left,
-    through ``workspace_fd``, the open workspace: the job may have moved or removed the path.
+    through ``workspace_fd``, the open workspace: the job may have moved or removed the path,
+    and as the job's user, like every workspace access.
     """
     start = time.monotonic()
     out, err = Capture(job.limits.output_bytes), Capture(job.limits.output_bytes)
@@ -681,9 +738,10 @@ def run_job(
         stderr_truncated=err.truncated,
         duration_ms=_ms_since(start),
     )
-    outputs, truncated, missing = collect_outputs(
-        workspace_fd, job.outputs, job.limits.output_file_bytes
-    )
+    with as_job_user():
+        outputs, truncated, missing = collect_outputs(
+            workspace_fd, job.outputs, job.limits.output_file_bytes
+        )
     reply.update(outputs=outputs, outputs_truncated=truncated, missing_outputs=missing)
     return reply
 
@@ -711,14 +769,16 @@ def serve(root: Path, stdin: BinaryIO, *, memory_events: Path = MEMORY_EVENTS) -
         return error_reply("bad_job", start)
     workspace = root / "work"
     try:
-        for name in ("work", "tmp", "var-tmp"):
-            os.mkdir(root / name, DIR_MODE)
-        fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with as_job_user():
+            for name in ("work", "tmp", "var-tmp"):
+                os.mkdir(root / name, DIR_MODE)
+            fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
         return error_reply("workspace_error", start)
     try:
         try:
-            write_files(fd, job.files, job.cwd)
+            with as_job_user():
+                write_files(fd, job.files, job.cwd)
         except (OSError, ValueError):
             return error_reply("workspace_error", start)
         return run_job(job, workspace, fd, memory_events=memory_events)
@@ -757,6 +817,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     start = time.monotonic()
     try:
+        if os.getresuid() != (0, 0, 0):
+            raise OSError(errno.EPERM, "the runner must run as root")
         _set_undumpable()
         os.umask(0o022)
     except OSError:

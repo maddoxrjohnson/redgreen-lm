@@ -5,14 +5,18 @@ import json
 import os
 import resource
 import signal
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fake_ids import job_user
 
 from redgreen_lm.sandbox import api, runner
 from redgreen_lm.sandbox.api import ENV_ALLOWLIST, SandboxJob, SandboxLimits
+
+__all__ = ["job_user"]  # fixtures
 
 
 def make_job(argv: list[str], limits: dict[str, Any] | None = None, **fields: Any) -> SandboxJob:
@@ -365,7 +369,7 @@ def test_spawn_checks_cwd_itself(tmp_path: Path, cwd: str) -> None:
 
 
 def test_spawn_raises_for_a_missing_cwd(tmp_path: Path) -> None:
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(subprocess.SubprocessError):
         runner.spawn(parsed(make_job(["true"], cwd="missing")), tmp_path)
 
 
@@ -373,7 +377,7 @@ def test_spawn_raises_for_a_missing_cwd(tmp_path: Path) -> None:
 def test_spawn_raises_for_an_unsearchable_cwd(tmp_path: Path) -> None:
     (tmp_path / "closed").mkdir(mode=0o600)
     try:
-        with pytest.raises(PermissionError):
+        with pytest.raises(subprocess.SubprocessError):
             runner.spawn(parsed(make_job(["true"], cwd="closed")), tmp_path)
     finally:
         (tmp_path / "closed").chmod(0o700)
