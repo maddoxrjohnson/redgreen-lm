@@ -7,12 +7,12 @@ import time
 from pathlib import Path
 
 
-def reply(job: dict[str, object], stdout: str = "", **fields: object) -> str:
+def reply(job: dict[str, object], stdout: object = "", **fields: object) -> str:
     base = {"exit_code": 0, "stdout": stdout, "duration_ms": 1.5}
     return json.dumps({**base, "missing_outputs": job["outputs"], **fields})
 
 
-def answer(job: dict[str, object], mode: str, oom: Path) -> bytes:
+def answer(job: dict[str, object], mode: str, oom: Path, name: str) -> bytes:
     """The reply bytes of ``mode``; ``exact`` and ``huge`` give a valid reply of argv[1] bytes."""
     if mode == "oom":
         oom.touch()
@@ -31,7 +31,9 @@ def answer(job: dict[str, object], mode: str, oom: Path) -> bytes:
     line = reply(job, "hi")
     return {
         "ok": line + "\n",
+        "nap": line + "\n",
         "echo": reply(job, json.dumps(job["files"])) + "\n",
+        "whoami": reply(job, name) + "\n",
         "garbage": "not json\n",
         "list": "[1]\n",
         "two-lines": line.replace(", ", ",\n", 1) + "\n",  # valid JSON over two lines
@@ -41,6 +43,10 @@ def answer(job: dict[str, object], mode: str, oom: Path) -> bytes:
         "extra-key": reply(job, pid=1) + "\n",
         "wrong-outputs": reply(job, missing_outputs=[]) + "\n",
         "invalid": reply(job, signal=9) + "\n",
+        "str-exit-code": reply(job, exit_code="0") + "\n",
+        "int-timed-out": reply(job, timed_out=0) + "\n",
+        "int-stdout": reply(job, stdout=5) + "\n",
+        "bool-duration": reply(job, duration_ms=True) + "\n",
         "bad-job": json.dumps({"error": "bad_job", "duration_ms": 0.5}) + "\n",
         "no-outputs": json.dumps({"exit_code": 0, "duration_ms": 1}) + "\n",
         "error-listed": json.dumps({"error": "x", "duration_ms": 1, "missing_outputs": []}) + "\n",
@@ -54,7 +60,13 @@ def main() -> None:
     with log.open("a") as file:
         file.write(json.dumps(args) + "\n")
     oom = log.parent / f"{args[3] if args[0] == 'run' else args[-1]}.oom"
-    if args[0] == "inspect":
+    if args[0] == "ps":
+        print(os.environ.get("FAKE_DOCKER_PS", ""))
+    elif args[0] == "info":
+        found = os.environ.get("FAKE_DOCKER_INFO", "")
+        print(found.removeprefix("!"))
+        sys.exit(found.startswith("!"))
+    elif args[0] == "inspect":
         print("true" if oom.exists() else "false", flush=True)
         sys.exit(os.environ.get("FAKE_DOCKER_INSPECT") == "fail")
     elif args[0] == "run":
@@ -68,7 +80,11 @@ def main() -> None:
         job = json.loads(sys.stdin.buffer.readline())
         if job["argv"][0] == "hang":
             time.sleep(60)
-        sys.stdout.buffer.write(answer(job, job["argv"][0], oom))
+        if job["argv"][0] == "nap":
+            time.sleep(1)
+            with log.open("a") as file:
+                file.write(json.dumps(["woke", args[3]]) + "\n")
+        sys.stdout.buffer.write(answer(job, job["argv"][0], oom, args[3]))
 
 
 if __name__ == "__main__":

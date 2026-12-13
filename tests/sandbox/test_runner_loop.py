@@ -269,6 +269,17 @@ def test_serve_replies_bad_job(
     assert list(root.iterdir()) == []
 
 
+def test_serve_does_not_count_the_wait_for_the_job(tmp_path: Path) -> None:
+    def slow_readline(size: int) -> bytes:
+        time.sleep(0.3)
+        return b"not json\n"
+
+    stream = mock.Mock(readline=slow_readline)
+    (root := tmp_path / "root").mkdir()
+    reply = serve(root, stream)
+    assert (reply["error"], float(str(reply["duration_ms"])) < 200) == ("bad_job", True)
+
+
 @pytest.mark.usefixtures("container")
 def test_serve_accepts_a_job_of_the_limit_and_bounds_the_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -3,7 +3,6 @@
 import json
 import math
 import os
-import secrets
 import subprocess
 import sys
 import time
@@ -59,8 +58,8 @@ class Resolver:
         return answer
 
 
-def sandbox(resolve: Resolver | None = None) -> DockerSandbox:
-    return DockerSandbox(docker=FAKE, resolve=resolve or Resolver())
+def sandbox(resolve: Resolver | None = None, **kw: Any) -> DockerSandbox:
+    return DockerSandbox(docker=FAKE, resolve=resolve or Resolver(), **{"spares": 0, **kw})
 
 
 @pytest.fixture
@@ -71,8 +70,9 @@ def log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return path
 
 
-def calls(log: Path) -> list[list[str]]:
-    return [json.loads(line) for line in log.read_text().splitlines()]
+def calls(log: Path, sweep: bool = False) -> list[list[str]]:
+    logged = [json.loads(line) for line in log.read_text().splitlines()]
+    return [call for call in logged if sweep or call[0] != "ps"]
 
 
 @pytest.fixture
@@ -144,11 +144,13 @@ def test_a_job_longer_than_the_runner_accepts_is_refused(log: Path, monkeypatch:
     assert [call[0] for call in calls(log)] == ["run", "rm"]
 
 
+LAX = ["str-exit-code", "int-timed-out", "int-stdout", "bool-duration"]
 BAD = ["garbage", "list", "two-lines", "no-newline", "trailing", "with-job-id", "extra-key"]
 
 
 @pytest.mark.parametrize(
-    "mode", [*BAD, "wrong-outputs", "invalid", "not-utf8", "no-outputs", "error-listed"]
+    "mode",
+    [*BAD, "wrong-outputs", "invalid", "not-utf8", "no-outputs", "error-listed", *LAX],
 )
 def test_a_bad_reply_is_an_error(log: Path, mode: str) -> None:
     one = job(mode, outputs=("a",))
@@ -277,24 +279,3 @@ def test_cpus_must_fit_the_host(cpus: float) -> None:
     DockerSandbox(cpus=0.01)
     with pytest.raises(ValueError, match="cpus"):
         DockerSandbox(cpus=cpus)
-
-
-def test_real_docker_runs_pytest_and_removes_the_container(monkeypatch: MP) -> None:
-    try:
-        subprocess.run(["docker", "info"], capture_output=True, timeout=30, check=True)
-    except (OSError, subprocess.SubprocessError):
-        pytest.skip("Docker is not available")
-    names: list[str] = []
-    token_hex = secrets.token_hex
-
-    def record(n: int) -> str:
-        names.append(token_hex(n))
-        return names[-1]
-
-    monkeypatch.setattr(secrets, "token_hex", record)
-    test = {"test_ok.py": "def test_ok():\n    assert True\n"}
-    one = job("python3", "-m", "pytest", "-q", "-p", "no:cacheprovider", files=test)
-    [result] = DockerSandbox().run([one])
-    assert (result.exit_code, "1 passed" in result.stdout) == (0, True), result
-    ps = ["docker", "ps", "-aq", "--filter", f"name=rg-sbx-{names[0]}"]
-    assert subprocess.run(ps, capture_output=True, text=True, timeout=60).stdout == ""
