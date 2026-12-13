@@ -61,9 +61,17 @@ jobs:
         if: matrix.target == 'test'
         uses: ./.github/actions/install-gitleaks
 
+      - name: Allow unprivileged user namespaces
+        # The sandbox runner's end-to-end tests run it as PID 1 under `unshare`, which
+        # Ubuntu 24.04 blocks by default through AppArmor.
+        if: matrix.target == 'test'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Run the make target
         env:
           TARGET: ${{ matrix.target }}
+          # The tests that need user namespaces fail instead of skipping.
+          REQUIRE_USERNS: "1"
         run: make "$TARGET"
 
   guards:
