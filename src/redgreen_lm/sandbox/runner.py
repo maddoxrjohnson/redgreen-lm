@@ -703,6 +703,7 @@ def serve(root: Path, stdin: BinaryIO, *, memory_events: Path = MEMORY_EVENTS) -
     start = time.monotonic()
     try:
         data = stdin.readline(MAX_JOB_BYTES + 1)
+        start = time.monotonic()  # after the read: a warm container may wait long for its job
         if len(data) > MAX_JOB_BYTES:
             raise ValueError("the job is too long")
         job = parse_job(data)
