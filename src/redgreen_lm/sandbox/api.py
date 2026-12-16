@@ -92,8 +92,8 @@ class SandboxLimits(_Validated):
         memory_mb: Total memory in MiB of all the job's processes together (as cgroup
             ``memory.max``); an overrun is an OOM kill, not a failed allocation. The job's
             processes and the files it writes in the workspace and temporary folders share one
-            memory cgroup, which a sandbox may size with a fixed, documented share for its own
-            runner on top.
+            memory cgroup, which a sandbox may size with a documented share for its own runner
+            on top, including an allowance based on the encoded job size.
         processes: Total processes of the job at once (as cgroup ``pids.max``).
         file_mb: Size in MiB of the largest single file the job may write (``RLIMIT_FSIZE``).
         disk_mb: Total MiB of every writable location of the job together: the workspace,

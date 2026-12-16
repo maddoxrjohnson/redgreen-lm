@@ -48,7 +48,7 @@ from redgreen_lm.sandbox.api import SandboxJob, SandboxLimits, SandboxResult
 from redgreen_lm.sandbox.runner import MAX_JOB_BYTES
 
 RUNNER_MB = 64
-"""MiB for the runner's own memory on top of the job's; provisional until measured."""
+"""Base MiB for the runner, before the allowance for decoding its job."""
 GRACE_S = 30.0
 """Host watchdog slack beyond ``timeout_s``: start, the runner's kill wait, collection."""
 DOCKER_TIMEOUT_S = 60.0
@@ -77,10 +77,11 @@ def container_argv(
     *,
     cpus: float,
     runtime: str = "runc",
+    job_data: bytes = b"",
 ) -> list[str]:
     """Return the ``docker run`` command line of one job's container.
 
-    One memory cgroup of ``memory_mb`` plus ``RUNNER_MB`` plus the runner's stdout and stderr
+    One memory cgroup of ``memory_mb`` plus ``RUNNER_MB``, job decoding and stdout and stderr
     buffers holds the job, the runner and the ``/sandbox`` tmpfs, so files the job writes count
     against it, and the job may use whatever part of the runner's share the runner does not.
     Raises ValueError unless ``image_id`` is ``sha256:`` and 64 hex digits, ``name`` is
@@ -92,6 +93,13 @@ def container_argv(
         raise ValueError(f"not a sandbox container name: {name[:100]!r}")
     if runtime not in RUNTIMES:
         raise ValueError(f"not an allowed runtime: {runtime[:100]!r}")
+    if len(job_data) > MAX_JOB_BYTES:
+        raise ValueError("the job is too long")
+    # Keep room for the wire bytes, decoded JSON document and parsed strings.
+    # A non-BMP character can widen the whole document and parsed string to four
+    # bytes per character, including their ASCII characters.
+    # The base covers sub-MiB rounding; the wire includes its terminating newline.
+    decoding_mb = len(job_data) * (3 if job_data.isascii() else 9) // 1_048_576
     memory = limits.memory_mb + RUNNER_MB + math.ceil(2 * limits.output_bytes / 1_048_576)
     tmpfs = f"/sandbox:size={limits.disk_mb}m,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700"
     return [
@@ -99,7 +107,8 @@ def container_argv(
         "--init=false", "--cgroupns", "private", "--runtime", runtime, "--network", "none",
         "--read-only", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID",
         "--security-opt", "no-new-privileges", "--user", "0:0", "--ipc", "none",
-        "--tmpfs", tmpfs, "--memory", f"{memory}m", "--memory-swap", f"{memory}m",
+        "--tmpfs", tmpfs, "--memory", f"{memory + decoding_mb}m",
+        "--memory-swap", f"{memory + decoding_mb}m",
         "--pids-limit", str(limits.processes + 1), "--cpus", f"{cpus:.2f}",
         "--ulimit", "core=0", "--ulimit", "msgqueue=0", "--ulimit", "nofile=1024",
         "--log-driver", "none", "--hostname", "sandbox", image_id,
@@ -406,18 +415,19 @@ class DockerSandbox:
         """Run one job in a warm or new container, then remove the container."""
         start = time.monotonic()
         limits, spec = job.limits, (self._docker, _KEY_NAME, image_id, job.limits)
-        key = tuple(container_argv(*spec, cpus=self._cpus, runtime=self._runtime))
         container = None
         try:
+            wire = job.model_dump_json().encode() + b"\n"
+            key = tuple(
+                container_argv(*spec, cpus=self._cpus, runtime=self._runtime, job_data=wire)
+            )
             try:
                 container = self._take(key) or self._start(key)
             except OSError:
                 return _result(job, start, error="docker_error")
             client = container.client
             deadline = time.monotonic() + limits.timeout_s + GRACE_S
-            data = _exchange(
-                client, job.model_dump_json().encode() + b"\n", deadline, reply_cap(job)
-            )
+            data = _exchange(client, wire, deadline, reply_cap(job))
             if data:
                 return _parse(job, data) or _result(job, start, error="bad_reply")
             if client.wait(max(0.0, deadline - time.monotonic())) == 125:  # docker run failed
