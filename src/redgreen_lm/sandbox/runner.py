@@ -14,10 +14,11 @@ resource limits, and it caps what it keeps of the job's output; the container's 
 its memory and process count. The job is over once its main process has exited and no other
 process is left; at the deadline the runner kills every process in the container.
 
-The runner runs as root with only the SETUID and SETGID capabilities and no way to gain more;
+The runner runs as root with only the SETUID, SETGID and CHOWN capabilities and no way to gain more;
 the job runs as uid and gid ``JOB_UID`` with no capabilities and no supplementary groups, so it
 cannot signal, trace, limit or reprioritise the runner. Without CAP_DAC_OVERRIDE root cannot
-enter the job's ``/sandbox``, and without CAP_KILL it cannot signal the job, so the runner sets
+access job files or folders whose permissions exclude it, and without CAP_KILL it cannot
+signal the job, so the runner sets
 its effective ids to the job's for each workspace access and for the kill, and only while no
 job process exists or to kill them all. Even while its effective uid is the job's, a job
 process cannot signal the runner or change its limits, since those need a matching real or
@@ -769,9 +770,10 @@ def serve(root: Path, stdin: BinaryIO, *, memory_events: Path = MEMORY_EVENTS) -
         return error_reply("bad_job", start)
     workspace = root / "work"
     try:
+        for name in ("work", "tmp", "var-tmp"):
+            os.mkdir(root / name, DIR_MODE)
+            os.chown(root / name, JOB_UID, JOB_GID)
         with as_job_user():
-            for name in ("work", "tmp", "var-tmp"):
-                os.mkdir(root / name, DIR_MODE)
             fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
         return error_reply("workspace_error", start)

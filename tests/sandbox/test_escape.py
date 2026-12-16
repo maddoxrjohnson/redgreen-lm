@@ -58,7 +58,7 @@ print(json.dumps({"connect": errno_of(connect), "dns": dns, "dev": dev,
                   "sys": sorted(os.listdir("/sys/class/net"))}))
 """,
     "writes": """
-dirs = ("/", "/etc", "/opt", "/usr/local", "/root", "/tmp", "/var/tmp")
+dirs = ("/", "/etc", "/opt", "/usr/local", "/root", "/sandbox", "/tmp", "/var/tmp")
 seen = {d: errno_of(create, os.path.join(d, "probe")) if os.path.isdir(d) else "absent"
         for d in dirs}
 seen["/dev/shm"] = errno_of(create, "/dev/shm/probe") if os.path.exists("/dev/shm") else "absent"
@@ -207,8 +207,10 @@ def test_only_the_temporary_folders_are_writable(results: Results) -> None:
     seen = reply(result)
     errors = seen["seen"]
     assert isinstance(errors, dict)
-    assert {path: errors[path] for path in ("/", "/etc", "/opt", "/usr/local", "/root")} == {
-        "/": "EROFS", "/etc": "EROFS", "/opt": "EROFS", "/usr/local": "EROFS", "/root": "EACCES",
+    paths = ("/", "/etc", "/opt", "/usr/local", "/root", "/sandbox")
+    assert {path: errors[path] for path in paths} == {
+        "/": "EROFS", "/etc": "EROFS", "/opt": "EROFS", "/usr/local": "EROFS",
+        "/root": "EACCES", "/sandbox": "EACCES",
     }  # fmt: skip
     assert (errors["/dev/shm"], errors["/dev/mqueue"]) == ("absent", "EMFILE")  # msgqueue=0
     assert (errors["/tmp"], errors["/var/tmp"]) == ("ok", "ok")
