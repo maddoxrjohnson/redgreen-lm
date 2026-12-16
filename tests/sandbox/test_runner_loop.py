@@ -332,6 +332,7 @@ spec = importlib.util.spec_from_file_location("runner", sys.argv[1])
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 runner.as_job_user, runner.become_job_user = contextlib.nullcontext, lambda: None
+runner.os.chown = lambda *args: None
 sys.exit(runner.main(sys.argv[2:]))
 """
 

@@ -44,6 +44,8 @@ print(json.dumps({
     "oom": oom,
     "input": list(os.stat("in.txt")[4:6]),
     "cwd": os.getcwd(),
+    "folders": [[s.st_uid, s.st_gid, oct(s.st_mode & 0o777)] for s in map(os.stat,
+                ("/sandbox", "/sandbox/work", "/sandbox/tmp", "/sandbox/var-tmp"))],
 }))
 """
 
@@ -74,12 +76,13 @@ def test_real_docker_runs_the_job_as_its_own_user_without_capabilities() -> None
         "CapAmb": "0" * 16,
         "NoNewPrivs": "1",
     }
-    assert seen["one"] == ["0\t0\t0\t0", "00000000000000c0"]
+    assert seen["one"] == ["0\t0\t0\t0", "00000000000000c1"]
     assert seen["errors"] == dict.fromkeys(
         ("setpriority", "sched_setscheduler", "prlimit", "kill"), "EPERM"
     )
     assert (seen["oom"], seen["input"]) == ("1000", [10001, 10001])
     assert seen["cwd"] == "/sandbox/work/sub"
+    assert seen["folders"] == [[0, 0, "0o755"], *[[10001, 10001, "0o755"]] * 3]
     # Killed at its deadline without CAP_KILL, long before the host's watchdog.
     assert (slept.timed_out, slept.signal, slept.error) == (True, 9, None)
     assert slept.duration_ms < 5000

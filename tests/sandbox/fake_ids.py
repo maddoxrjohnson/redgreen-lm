@@ -4,6 +4,7 @@ Each module that starts jobs through the runner imports ``job_user``, which is a
 """
 
 import contextlib
+import os
 from collections.abc import Iterator
 
 import pytest
@@ -37,4 +38,5 @@ def job_user(monkeypatch: pytest.MonkeyPatch) -> JobUser:
     recorder = JobUser()
     monkeypatch.setattr(runner, "as_job_user", recorder)
     monkeypatch.setattr(runner, "become_job_user", lambda: None)
+    monkeypatch.setattr(os, "chown", lambda *args: None)
     return recorder
