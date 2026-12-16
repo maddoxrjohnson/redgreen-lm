@@ -2,10 +2,10 @@
 
 Each container starts from a pinned image id (never a tag) and is removed after its job, best
 effort: a failed removal leaves a labelled container behind. It has no network, a read-only
-root, no way to gain privileges, a private ``/sandbox`` tmpfs owned by the job's user, and
-memory, process and CPU limits. Its runner is root with only the SETUID and SETGID
-capabilities, which it needs to run the job as a non-root user with none. No host
-environment, mount or secret reaches a job; Docker still provides read-only
+root, no way to gain privileges, a private root-owned ``/sandbox`` tmpfs with job-owned
+working folders, and memory, process and CPU limits. Its runner is root with only
+the SETUID, SETGID and CHOWN capabilities, which it needs to run the job as a non-root user
+with none. No host environment, mount or secret reaches a job; Docker still provides read-only
 ``/etc/resolv.conf``, ``/etc/hosts`` and ``/etc/hostname``. The host writes the job and reads
 the one reply line under a watchdog, so a container that never reads or never answers cannot
 hang the host.
@@ -101,11 +101,12 @@ def container_argv(
     # The base covers sub-MiB rounding; the wire includes its terminating newline.
     decoding_mb = len(job_data) * (3 if job_data.isascii() else 9) // 1_048_576
     memory = limits.memory_mb + RUNNER_MB + math.ceil(2 * limits.output_bytes / 1_048_576)
-    tmpfs = f"/sandbox:size={limits.disk_mb}m,nosuid,nodev,noexec,uid=10001,gid=10001,mode=0700"
+    tmpfs = f"/sandbox:size={limits.disk_mb}m,nosuid,nodev,noexec,uid=0,gid=0,mode=0755"
     return [
         *docker, "run", "-i", "--name", name, "--label", LABEL, "--pull", "never",
         "--init=false", "--cgroupns", "private", "--runtime", runtime, "--network", "none",
         "--read-only", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID",
+        "--cap-add", "CHOWN",
         "--security-opt", "no-new-privileges", "--user", "0:0", "--ipc", "none",
         "--tmpfs", tmpfs, "--memory", f"{memory + decoding_mb}m",
         "--memory-swap", f"{memory + decoding_mb}m",

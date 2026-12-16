@@ -120,7 +120,7 @@ def test_the_process_limit_at_exec_is_a_sandbox_error(
     assert run_in_process(make_job(["true"]), tmp_path).error == "spawn_error"
 
 
-def test_serve_touches_the_workspace_only_as_the_job_user(
+def test_serve_creates_job_owned_folders_as_root_and_accesses_them_as_the_job_user(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, job_user: JobUser
 ) -> None:
     real_mkdir, real_open = os.mkdir, os.open
@@ -129,6 +129,9 @@ def test_serve_touches_the_workspace_only_as_the_job_user(
     def mkdir(path: Any, *args: Any, **kwargs: Any) -> None:
         seen.append(f"mkdir {job_user.inside}")
         real_mkdir(path, *args, **kwargs)
+
+    def chown(path: Any, uid: int, gid: int) -> None:
+        seen.append(f"chown {job_user.inside} {Path(path).name} {uid} {gid}")
 
     def opened(path: Any, *args: Any, **kwargs: Any) -> int:
         seen.append(f"open {job_user.inside}")
@@ -140,13 +143,33 @@ def test_serve_touches_the_workspace_only_as_the_job_user(
 
     (root := tmp_path / "root").mkdir()
     monkeypatch.setattr(os, "mkdir", mkdir)
+    monkeypatch.setattr(os, "chown", chown)
     monkeypatch.setattr(os, "open", opened)
     monkeypatch.setattr(runner, "run_job", run_job)
     job = make_job(["true"], files={"a/b": "x"})
     assert serve(root, job.model_dump_json().encode()) == {"ran": True}
     # The workspace's three folders and its fd; the file's folder, the folder fd and the file.
-    assert seen == [*["mkdir True"] * 3, "open True", "mkdir True", *["open True"] * 2, "run False"]
+    assert seen == [
+        "mkdir False",
+        "chown False work 10001 10001",
+        "mkdir False",
+        "chown False tmp 10001 10001",
+        "mkdir False",
+        "chown False var-tmp 10001 10001",
+        "open True",
+        "mkdir True",
+        *["open True"] * 2,
+        "run False",
+    ]
     assert (root / "work/a/b").read_text() == "x"
+
+
+def test_serve_reports_a_folder_ownership_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(os, "chown", mock.Mock(side_effect=PermissionError))
+    (root := tmp_path / "root").mkdir()
+    assert serve(root, make_job(["true"]).model_dump_json().encode())["error"] == "workspace_error"
 
 
 @pytest.mark.usefixtures("container")
