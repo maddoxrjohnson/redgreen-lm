@@ -72,7 +72,13 @@ jobs:
           TARGET: ${{ matrix.target }}
           # The tests that need user namespaces fail instead of skipping.
           REQUIRE_USERNS: "1"
-        run: make "$TARGET"
+        run: |
+          if [[ "$TARGET" == test ]]; then
+            # Pull the public sandbox base image without the runner's Docker credentials.
+            DOCKER_CONFIG=$(mktemp -d)
+            export DOCKER_CONFIG
+          fi
+          make "$TARGET"
 
   guards:
     # Leak guard over the tree and the full history of the commit under test.
