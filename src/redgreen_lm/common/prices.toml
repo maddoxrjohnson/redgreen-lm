@@ -1,0 +1,19 @@
+date = "2026-12-17"
+token_source = "https://platform.claude.com/docs/en/about-claude/pricing"
+gpu_source = "https://modal.com/pricing"
+# Global Batch API rates per million uncached tokens.
+[models."claude-haiku-5-5"]
+input = "0.05"
+output = "0.25"
+long_input = "0.25"
+long_output = "1.25"
+threshold = 100000
+[models."claude-sonnet-5-5"]
+input = "1"
+output = "5"
+[models."claude-opus-5-5"]
+input = "2"
+output = "10"
+[gpu]
+# GPU only, excluding CPU, RAM and storage.
+l4_second = "0.000206"
