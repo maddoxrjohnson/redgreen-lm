@@ -15,6 +15,7 @@ import pytest
 from redgreen_lm.sandbox import images, pool
 from redgreen_lm.sandbox.api import SandboxJob, SandboxLimits, SandboxResult
 from redgreen_lm.sandbox.pool import DockerSandbox
+from redgreen_lm.sandbox.runner import MAX_JOB_BYTES
 
 FAKE = (sys.executable, "-I", "-S", str(Path(__file__).with_name("fake_docker.py")))
 ID = "sha256:" + "ab" * 32
@@ -280,3 +281,57 @@ def test_cpus_must_fit_the_host(cpus: float) -> None:
     DockerSandbox(cpus=0.01)
     with pytest.raises(ValueError, match="cpus"):
         DockerSandbox(cpus=cpus)
+
+
+@pytest.mark.parametrize(
+    ("wire", "extra"),
+    [
+        (b"x" * 1_048_576, 3),
+        ("é".encode() + b"x" * 1_048_574, 9),
+        ("😀".encode() + b"x" * 1_048_572, 9),
+        (b"x" * 349_525, 0),
+    ],
+)
+def test_runner_decoding_allowance(wire: bytes, extra: int) -> None:
+    argv = pool.container_argv((), NAME, ID, SandboxLimits(), cpus=1.0, job_data=wire)
+    assert argv[argv.index("--memory") + 1] == f"{1090 + extra}m"
+    assert argv[argv.index("--memory-swap") + 1] == f"{1090 + extra}m"
+
+
+def test_runner_refuses_oversized_wire_data() -> None:
+    with pytest.raises(ValueError, match="too long"):
+        pool.container_argv(
+            (),
+            NAME,
+            ID,
+            SandboxLimits(),
+            cpus=1.0,
+            job_data=b"x" * (MAX_JOB_BYTES + 1),
+        )
+
+
+@pytest.mark.parametrize(("prefix", "extra"), [("", 3), ("é", 9), ("😀", 9)])
+def test_run_sizes_the_container_for_the_wire_job(log: Path, prefix: str, extra: int) -> None:
+    one = job("ok", files={"a": prefix + "x" * 1_048_576})
+    assert sandbox().run([one])[0].error is None
+    argv = calls(log)[0]
+    assert argv[argv.index("--memory") + 1] == f"{1090 + extra}m"
+
+
+def test_worker_serialization_failure_does_not_lose_the_batch(log: Path, monkeypatch: MP) -> None:
+    original = SandboxJob.model_dump_json
+
+    def serialize(self: SandboxJob, *args: Any, **kwargs: Any) -> str:
+        if self.argv == ("broken",):
+            raise MemoryError("cannot serialize")
+        return original(self, *args, **kwargs)
+
+    # Image resolution runs after boundary validation, before the workers start.
+    resolver = Resolver(hook=lambda: monkeypatch.setattr(SandboxJob, "model_dump_json", serialize))
+    jobs = [job("broken"), job("ok")]
+    failed, good = sandbox(resolver).run(jobs)
+    assert failed.answers(jobs[0])
+    assert failed.error == "sandbox_error"
+    assert good.answers(jobs[1])
+    assert (good.error, good.exit_code) == (None, 0)
+    assert [call[0] for call in calls(log)] == ["run", "rm"]
