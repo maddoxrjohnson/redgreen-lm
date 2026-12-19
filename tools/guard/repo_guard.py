@@ -988,7 +988,7 @@ class Scanner:
                 self.check_identity(f"{label} tagger", ident)
             oid = require_oid((headers.get("object") or [""])[0], "tag target")
             kind = object_type(oid)
-        else:
+        if kind == "tag":
             raise GuardError("tag chain of a pushed ref is too deep")
         if kind != "commit":
             kind = mask_private_terms(kind, self.terms)
