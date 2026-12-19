@@ -58,6 +58,19 @@ class SourceText:
         self.text = text
         self._line_starts = [0, *(match.end() for match in _NEWLINE.finditer(text))]
 
+    def node_span(self, node: ast.expr | ast.stmt) -> tuple[int, int]:
+        """Return the start and end offsets of a node, without any parentheses around it.
+
+        Raises:
+            ValueError: if the node has no end position, or is on a line this source lacks.
+        """
+        if node.end_lineno is None or node.end_col_offset is None:
+            raise ValueError("the node has no end position")
+        return (
+            self._offset(node.lineno, node.col_offset),
+            self._offset(node.end_lineno, node.end_col_offset),
+        )
+
     def operator_span(self, left: ast.expr, symbol: str, right: ast.expr) -> tuple[int, int]:
         """Return the start and end offsets of the operator ``symbol`` between two operands.
 
@@ -65,9 +78,7 @@ class SourceText:
             ValueError: if the text between the operands is not exactly one ``symbol`` with
                 optional whitespace, line continuations, parentheses and comments around it.
         """
-        if left.end_lineno is None or left.end_col_offset is None:
-            raise ValueError("the left operand has no end position")
-        gap_start = self._offset(left.end_lineno, left.end_col_offset)
+        _, gap_start = self.node_span(left)
         gap_end = self._offset(right.lineno, right.col_offset)
         gap = re.compile(rf"{_FILLER}({re.escape(symbol)}){_FILLER}")
         match = gap.fullmatch(self.text, gap_start, gap_end)
