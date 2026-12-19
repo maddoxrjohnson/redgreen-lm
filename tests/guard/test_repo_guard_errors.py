@@ -583,15 +583,32 @@ def test_pushed_tag_of_a_blob_is_a_ref_target_violation(repo: Repo) -> None:
     assert "ref-target: ref refs/tags/blobtag: points to a blob, not a commit" in proc.stderr
 
 
-def test_overly_deep_tag_chain_is_a_guard_error(repo: Repo) -> None:
+@pytest.mark.parametrize(("depth", "expected"), [(31, 0), (32, 0), (33, 2)])
+def test_tag_chain_depth_boundary(repo: Repo, depth: int, expected: int) -> None:
     commit_unchecked(repo, {"src/a.py": "x = 1\n"})
-    repo.git("tag", "-a", "t0", "-m", "release")
-    for depth in range(1, 34):
-        repo.git("tag", "-a", f"t{depth}", f"t{depth - 1}", "-m", "release")
-    tip = repo.git("rev-parse", "refs/tags/t33").stdout.strip()
-    proc = repo.guard("push", "origin", stdin=push_stdin((tip, "refs/tags/t33", ZERO)))
-    assert proc.returncode == 2, output(proc)
-    assert "tag chain of a pushed ref is too deep" in proc.stderr
+    target = "HEAD"
+    for level in range(depth):
+        repo.git("tag", "-a", f"t{level}", target, "-m", "release")
+        target = f"t{level}"
+    tip = repo.git("rev-parse", f"refs/tags/{target}").stdout.strip()
+    proc = repo.guard("push", "origin", stdin=push_stdin((tip, f"refs/tags/{target}", ZERO)))
+    assert proc.returncode == expected, output(proc)
+    assert ("tag chain of a pushed ref is too deep" in proc.stderr) == (expected == 2)
+
+
+@pytest.mark.parametrize("violation", ["message", "blob", "commit"])
+def test_tag_chain_checks_deepest_tag_and_target(repo: Repo, violation: str) -> None:
+    body = f"owner {fake_email()}\n" if violation == "commit" else "x = 1\n"
+    commit_unchecked(repo, {"src/a.py": body})
+    target = "HEAD:src/a.py" if violation == "blob" else "HEAD"
+    for level in range(32):
+        message = f"owner {fake_email()}" if level == 0 and violation == "message" else "release"
+        repo.git("tag", "-a", f"t{level}", target, "-m", message)
+        target = f"t{level}"
+    tip = repo.git("rev-parse", "refs/tags/t31").stdout.strip()
+    proc = repo.guard("push", "origin", stdin=push_stdin((tip, "refs/tags/t31", ZERO)))
+    assert proc.returncode == 1, output(proc)
+    assert ("ref-target:" if violation == "blob" else "personal-data:") in proc.stderr
 
 
 # ---------------------------------------------------------------- install, doctor
