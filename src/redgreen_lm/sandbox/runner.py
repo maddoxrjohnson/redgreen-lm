@@ -707,7 +707,7 @@ def _wait(
         for fd, capture in zip((process.stdout, process.stderr), captures, strict=True):
             selector.register(fd, selectors.EVENT_READ, capture)
         while True:
-            if len(TRACE) < 12:
+            if len(TRACE) < 60 and (not TRACE or time.monotonic() - TRACE[-1]["t"] > 0.04):  # type: ignore[index]
                 _sample("tick", process.pid, captures)
             _drain_ready(selector, POLL_S)
             status = _reap_main(process, status)
