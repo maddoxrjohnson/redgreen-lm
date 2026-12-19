@@ -1,0 +1,102 @@
+"""Python source text addressed by AST position, and the mutants made from it."""
+
+import ast
+import re
+from bisect import bisect_right
+from dataclasses import dataclass
+
+_NEWLINE = re.compile(r"\r\n|\r|\n")
+
+# What can sit between two operands besides the operator: whitespace, line continuations,
+# parentheses and comments. Possessive quantifiers keep a failed match linear.
+_FILLER = r"(?:[\s\\()]++|#[^\r\n]*+)*+"
+
+
+@dataclass(frozen=True, slots=True)
+class Position:
+    """A place in source text. Lines and columns start at 1, as in Stryker mutation reports.
+
+    Attributes:
+        line: Line number, from 1.
+        column: Column in Unicode code points (not bytes or UTF-16 units), from 1.
+    """
+
+    line: int
+    column: int
+
+
+@dataclass(frozen=True, slots=True)
+class Mutant:
+    """A copy of some source with one small deliberate defect.
+
+    Attributes:
+        operator: Name of the mutation operator that made the change.
+        start: Where the replaced text starts in the original source.
+        end: Where the replaced text ends in the original source, exclusive.
+        original: The replaced text.
+        replacement: The text put in its place.
+        source: The whole mutated source; it differs from the original only in the replaced text.
+    """
+
+    operator: str
+    start: Position
+    end: Position
+    original: str
+    replacement: str
+    source: str
+
+
+class SourceText:
+    """Source text with its lines split the way the Python parser splits them.
+
+    The parser ends a line only at a line feed, a carriage return or the pair. ``str.splitlines``
+    also splits at characters such as form feeds, which would shift every later line.
+    """
+
+    def __init__(self, text: str) -> None:
+        """Index the lines of ``text``."""
+        self.text = text
+        self._line_starts = [0, *(match.end() for match in _NEWLINE.finditer(text))]
+
+    def operator_span(self, left: ast.expr, symbol: str, right: ast.expr) -> tuple[int, int]:
+        """Return the start and end offsets of the operator ``symbol`` between two operands.
+
+        Raises:
+            ValueError: if the text between the operands is not exactly one ``symbol`` with
+                optional whitespace, line continuations, parentheses and comments around it.
+        """
+        if left.end_lineno is None or left.end_col_offset is None:
+            raise ValueError("the left operand has no end position")
+        gap_start = self._offset(left.end_lineno, left.end_col_offset)
+        gap_end = self._offset(right.lineno, right.col_offset)
+        gap = re.compile(rf"{_FILLER}({re.escape(symbol)}){_FILLER}")
+        match = gap.fullmatch(self.text, gap_start, gap_end)
+        if match is None:
+            raise ValueError(f"no single {symbol!r} in {self.text[gap_start:gap_end]!r}")
+        return match.span(1)
+
+    def replace(self, operator: str, span: tuple[int, int], replacement: str) -> Mutant:
+        """Return the mutant that puts ``replacement`` in place of the text at ``span``."""
+        start, end = span
+        return Mutant(
+            operator=operator,
+            start=self._position(start),
+            end=self._position(end),
+            original=self.text[start:end],
+            replacement=replacement,
+            source=self.text[:start] + replacement + self.text[end:],
+        )
+
+    def _offset(self, lineno: int, col_offset: int) -> int:
+        """Convert an AST position (line from 1, column in UTF-8 bytes from 0) to an offset."""
+        if lineno > len(self._line_starts):
+            raise ValueError(f"the source has no line {lineno}")
+        start = self._line_starts[lineno - 1]
+        # A character takes at least one byte, so this slice covers the whole prefix.
+        prefix = self.text[start : start + col_offset].encode("utf-8")[:col_offset]
+        return start + len(prefix.decode("utf-8"))
+
+    def _position(self, offset: int) -> Position:
+        """Convert a text offset to a position."""
+        line = bisect_right(self._line_starts, offset)
+        return Position(line=line, column=offset - self._line_starts[line - 1] + 1)
