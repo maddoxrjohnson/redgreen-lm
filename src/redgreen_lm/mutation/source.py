@@ -10,6 +10,8 @@ _NEWLINE = re.compile(r"\r\n|\r|\n")
 # What can sit between two operands besides the operator: whitespace, line continuations,
 # parentheses and comments. Possessive quantifiers keep a failed match linear.
 _FILLER = r"(?:[\s\\()]++|#[^\r\n]*+)*+"
+# The same between the two words of one operator, where no parenthesis can stand.
+_WORD_GAP = r"(?:[\s\\]++|#[^\r\n]*+)++"
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,13 +76,17 @@ class SourceText:
     def operator_span(self, left: ast.expr, symbol: str, right: ast.expr) -> tuple[int, int]:
         """Return the start and end offsets of the operator ``symbol`` between two operands.
 
+        The two words of ``is not`` and ``not in`` may have whitespace, line continuations and
+        comments between them, which the span then includes.
+
         Raises:
             ValueError: if the text between the operands is not exactly one ``symbol`` with
                 optional whitespace, line continuations, parentheses and comments around it.
         """
         _, gap_start = self.node_span(left)
         gap_end = self._offset(right.lineno, right.col_offset)
-        gap = re.compile(rf"{_FILLER}({re.escape(symbol)}){_FILLER}")
+        words = _WORD_GAP.join(re.escape(word) for word in symbol.split())
+        gap = re.compile(rf"{_FILLER}({words}){_FILLER}")
         match = gap.fullmatch(self.text, gap_start, gap_end)
         if match is None:
             raise ValueError(f"no single {symbol!r} in {self.text[gap_start:gap_end]!r}")
