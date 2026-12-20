@@ -14,7 +14,8 @@ resource limits, and it caps what it keeps of the job's output; the container's 
 its memory and process count. The job is over once its main process has exited and no other
 process is left; at the deadline the runner kills every process in the container.
 
-The runner runs as root with only the SETUID, SETGID and CHOWN capabilities and no way to gain more;
+The runner runs as root with only the SETUID, SETGID, CHOWN and SYS_RESOURCE capabilities and no
+way to gain more;
 the job runs as uid and gid ``JOB_UID`` with no capabilities and no supplementary groups, so it
 cannot signal, trace, limit or reprioritise the runner. Without CAP_DAC_OVERRIDE root cannot
 access job files or folders whose permissions exclude it, and without CAP_KILL it cannot
@@ -26,6 +27,14 @@ saved uid, which stays 0; under runc the Linux kernel also refuses a change of t
 priority or scheduling, since the runner keeps capabilities the job lacks. At worst such a
 change would make the runner slow, which the host sees as a sandbox error. Each change
 of its ids resets the runner's dumpable flag, so the runner clears it again.
+
+When the container is out of memory the kernel kills the job first, but if the job's memory is
+not free fast enough it looks for another process, and only the runner is left. So the runner
+exempts itself while it starts and waits for the job, which is what it needs SYS_RESOURCE for. The
+same capability makes the job's own OOM priority final, so the job cannot become exempt as well.
+The cost is that a job can be built to leave the memory full of files and the pipes full of output
+just as its last process ends. The runner may then wait for memory that nothing can free, until
+the host's watchdog ends the container, which the host sees as a sandbox error.
 """
 
 import argparse
@@ -420,17 +429,41 @@ def become_job_user() -> None:
         raise RuntimeError("the job's process did not get the job's ids")
 
 
+def _set_oom_score(value: int) -> None:
+    """Set this process's OOM priority, from -1000 (never killed) to 1000 (killed first)."""
+    with open("/proc/self/oom_score_adj", "w") as adj:
+        adj.write(str(value))
+
+
+@contextlib.contextmanager
+def exempt_from_oom_kills() -> Iterator[None]:
+    """Keep the kernel from killing the runner when the container is out of memory.
+
+    Only around the start of the job and the wait for it. Otherwise a runner that overran the
+    container's memory by itself would hang until the host's watchdog, since nothing could be
+    killed. Does nothing without CAP_SYS_RESOURCE, as outside a container.
+    """
+    try:
+        _set_oom_score(-1000)
+    except OSError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        _set_oom_score(0)
+
+
 def _preexec(rlimits: Sequence[tuple[int, tuple[int, int]]], cwd: Path) -> Callable[[], None]:
     """Return the function the job's process runs before exec: limits, OOM priority, ids, cwd."""
 
     def preexec() -> None:
         for which, value in rlimits:
             resource.setrlimit(which, value)
-        # Only a bias: the job may lower its own value again, down to 0. Not writable on
-        # every host. Before the ids change: the process then becomes undumpable and its
-        # ``/proc/self`` files belong to root.
-        with contextlib.suppress(OSError), open("/proc/self/oom_score_adj", "w") as adj:
-            adj.write("1000")
+        # A failure must stop the job, which would inherit the runner's exemption. Written with
+        # CAP_SYS_RESOURCE the value is also the lowest the job may set. Before the ids change:
+        # the process then becomes undumpable and its ``/proc/self`` files belong to root.
+        _set_oom_score(1000)
         become_job_user()
         # Here, not by Popen, which changes directory before this function runs, as root,
         # which cannot search the job's workspace.
@@ -715,23 +748,24 @@ def run_job(
     reply: dict[str, object] = {"timed_out": False, "oom_killed": False}
     # Before the spawn, so an OOM kill right at the start is not taken into the baseline.
     oom_base = read_oom_kills(memory_events)
-    try:
-        process = spawn(job, workspace)
-    except (OSError, subprocess.SubprocessError):
-        return error_reply("spawn_error", start)
-    if isinstance(process, ExecFailed):
-        reply.update(exit_code=process.exit_code, signal=None)
-    else:
-        deadline = start + job.limits.timeout_s
+    with exempt_from_oom_kills():
         try:
-            status, cause = _wait(process, (out, err), deadline, oom_base, memory_events)
-        finally:
-            process.close()
-        if status is None:
-            return error_reply("kill_failed", start)
-        reply["exit_code"], reply["signal"] = status
-        if cause is not None:
-            reply[cause] = True
+            process = spawn(job, workspace)
+        except (OSError, subprocess.SubprocessError):
+            return error_reply("spawn_error", start)
+        if isinstance(process, ExecFailed):
+            reply.update(exit_code=process.exit_code, signal=None)
+        else:
+            deadline = start + job.limits.timeout_s
+            try:
+                status, cause = _wait(process, (out, err), deadline, oom_base, memory_events)
+            finally:
+                process.close()
+            if status is None:
+                return error_reply("kill_failed", start)
+            reply["exit_code"], reply["signal"] = status
+            if cause is not None:
+                reply[cause] = True
     reply.update(
         stdout=out.text(),
         stderr=err.text(),
