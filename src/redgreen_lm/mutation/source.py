@@ -60,7 +60,7 @@ class SourceText:
         self.text = text
         self._line_starts = [0, *(match.end() for match in _NEWLINE.finditer(text))]
 
-    def node_span(self, node: ast.expr | ast.stmt) -> tuple[int, int]:
+    def node_span(self, node: ast.expr | ast.stmt | ast.pattern) -> tuple[int, int]:
         """Return the start and end offsets of a node, without any parentheses around it.
 
         Raises:
