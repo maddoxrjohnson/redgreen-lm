@@ -184,7 +184,7 @@ def test_reading_stops_one_byte_past_the_cap(log: Path, monkeypatch: MP) -> None
 
 
 def test_no_reply_is_an_error_named_by_docker(log: Path, monkeypatch: MP) -> None:
-    lost_job, oom_job = job("silent-exit", outputs=("a",)), job("oom", outputs=("a", "b"))
+    lost_job, oom_job = job("silent-exit", outputs=("a",)), job("flagged", outputs=("a", "b"))
     lost, oom, failed = sandbox().run([lost_job, oom_job, job("exit-125")])
     assert (lost.error, lost.answers(lost_job)) == ("worker_lost", True)
     assert (oom.error, oom.signal, oom.oom_killed, oom.answers(oom_job)) == (
@@ -200,6 +200,25 @@ def test_no_reply_is_an_error_named_by_docker(log: Path, monkeypatch: MP) -> Non
     assert calls(log)[4:6] == [inspect, ["rm", "-f", name]]
     monkeypatch.setenv("FAKE_DOCKER_INSPECT", "fail")
     assert sandbox().run([oom_job])[0].error == "worker_lost"
+
+
+def test_a_runner_ended_by_sigkill_is_out_of_memory_without_asking_docker(log: Path) -> None:
+    # Docker can miss the kernel's event and leave its flag unset, as "killed" does.
+    killed_job = job("killed", outputs=("a",))
+    [killed] = sandbox().run([killed_job])
+    assert (killed.error, killed.oom_killed, killed.answers(killed_job)) == (
+        "worker_oom",
+        False,
+        True,
+    )
+    assert [call[0] for call in calls(log)] == ["run", "rm"]
+
+
+@pytest.mark.parametrize("mode", ["terminated", "client-killed"])
+def test_a_runner_ended_by_another_signal_is_left_to_docker(log: Path, mode: str) -> None:
+    [ended] = sandbox().run([job(mode)])
+    assert ended.error == "worker_lost"
+    assert [call[0] for call in calls(log)] == ["run", "inspect", "rm"]
 
 
 def test_a_container_that_exits_without_reading_is_lost(log: Path, monkeypatch: MP) -> None:

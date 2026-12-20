@@ -13,10 +13,14 @@ hang the host.
 
 The host never makes up a job outcome: every outcome comes from the runner's reply, and any
 doubt becomes a result with ``error`` set, which never counts as one. A container that gave
-no reply and that Docker reports as OOM-killed is the error ``worker_oom``: the job runs with
-``oom_score_adj`` 1000 and the runner is exempt while it waits for the job, so a plain job
-overrun is reported by the runner. A missing reply means the runner itself ran out, for example
-because the files a job leaves, its captured output and its output files do not fit together.
+no reply is the error ``worker_oom`` if its runner ended by SIGKILL (exit code 137) or Docker
+reports it as OOM-killed: the job runs with ``oom_score_adj`` 1000 and the runner is exempt
+while it waits for the job, so a plain job overrun is reported by the runner. A missing reply
+means the runner itself ran out, for example because the files a job leaves, its captured output
+and its output files do not fit together. The exit code decides first because Docker can miss
+the kernel's out-of-memory event and never set the flag. Nothing in the container can send
+SIGKILL to the runner, which is its PID 1, so 137 means the kernel or someone on the host
+killed it; only the latter is mislabelled.
 
 To hide start-up time the pool can keep warm spares: containers started for one exact
 command line whose runner waits for its job on stdin. A spare still runs exactly one job and
@@ -26,8 +30,8 @@ removal overtake the container's creation and leave it behind. For the same reas
 that outlives its host process exits by itself and is removed by the stale sweep of a later
 pool. That sweep removes only labelled containers that have exited or are dead, since
 another pool, maybe in another process, owns the others; it may remove such a pool's
-just-exited container before that pool inspects it, which can only turn its ``worker_oom``
-into ``worker_lost``.
+just-exited container before that pool inspects it, which can only turn a ``worker_oom``
+found by inspection into ``worker_lost``.
 """
 
 import contextlib
@@ -433,8 +437,11 @@ class DockerSandbox:
             data = _exchange(client, wire, deadline, reply_cap(job))
             if data:
                 return _parse(job, data) or _result(job, start, error="bad_reply")
-            if client.wait(max(0.0, deadline - time.monotonic())) == 125:  # docker run failed
+            status = client.wait(max(0.0, deadline - time.monotonic()))
+            if status == 125:  # docker run failed
                 return _result(job, start, error="docker_error")
+            if status == 137:  # the runner ended by SIGKILL; see the module docstring
+                return _result(job, start, error="worker_oom")
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 found = self._docker_call(
                     "inspect", "--format", "{{.State.OOMKilled}}", container.name
