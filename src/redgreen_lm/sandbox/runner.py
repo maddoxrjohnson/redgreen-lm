@@ -30,8 +30,11 @@ of its ids resets the runner's dumpable flag, so the runner clears it again.
 
 When the container is out of memory the kernel kills the job first, but if the job's memory is
 not free fast enough it looks for another process, and only the runner is left. So the runner
-exempts itself while job processes may exist, which is what it needs SYS_RESOURCE for. The same
-capability makes the job's own OOM priority final, so the job cannot become exempt as well.
+exempts itself while it starts and waits for the job, which is what it needs SYS_RESOURCE for. The
+same capability makes the job's own OOM priority final, so the job cannot become exempt as well.
+The cost is that a job can be built to leave the memory full of files and the pipes full of output
+just as its last process ends. The runner may then wait for memory that nothing can free, until
+the host's watchdog ends the container, which the host sees as a sandbox error.
 """
 
 import argparse
@@ -436,9 +439,9 @@ def _set_oom_score(value: int) -> None:
 def exempt_from_oom_kills() -> Iterator[None]:
     """Keep the kernel from killing the runner when the container is out of memory.
 
-    Only for the time job processes may exist. Otherwise a runner that overran the container's
-    memory by itself would hang until the host's watchdog, since nothing could be killed.
-    Does nothing without CAP_SYS_RESOURCE, as outside a container.
+    Only around the start of the job and the wait for it. Otherwise a runner that overran the
+    container's memory by itself would hang until the host's watchdog, since nothing could be
+    killed. Does nothing without CAP_SYS_RESOURCE, as outside a container.
     """
     try:
         _set_oom_score(-1000)

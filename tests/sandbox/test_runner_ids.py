@@ -137,6 +137,19 @@ def test_the_exemption_ends_when_the_job_cannot_start(
     assert seen == [-1000, 0]
 
 
+def test_the_exemption_ends_after_an_error_and_a_failure_to_end_it_is_raised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scores = mock.Mock()
+    monkeypatch.setattr(runner, "_set_oom_score", scores)
+    with pytest.raises(ValueError, match="inside"), runner.exempt_from_oom_kills():
+        raise ValueError("inside")
+    assert scores.call_args_list == [mock.call(-1000), mock.call(0)]
+    scores.side_effect = [None, PermissionError]
+    with pytest.raises(PermissionError), runner.exempt_from_oom_kills():
+        pass
+
+
 def test_without_the_capability_the_oom_score_stays(monkeypatch: pytest.MonkeyPatch) -> None:
     scores = mock.Mock(side_effect=PermissionError)
     monkeypatch.setattr(runner, "_set_oom_score", scores)

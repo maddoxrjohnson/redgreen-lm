@@ -14,9 +14,9 @@ hang the host.
 The host never makes up a job outcome: every outcome comes from the runner's reply, and any
 doubt becomes a result with ``error`` set, which never counts as one. A container that gave
 no reply and that Docker reports as OOM-killed is the error ``worker_oom``: the job runs with
-``oom_score_adj`` 1000 and the runner is exempt while it waits for the job, so a job overrun is
-reported by the runner, and a missing reply means the runner itself ran out, as when the job
-leaves more output files than its share can hold.
+``oom_score_adj`` 1000 and the runner is exempt while it waits for the job, so a plain job
+overrun is reported by the runner. A missing reply means the runner itself ran out, for example
+because the files a job leaves, its captured output and its output files do not fit together.
 
 To hide start-up time the pool can keep warm spares: containers started for one exact
 command line whose runner waits for its job on stdin. A spare still runs exactly one job and
