@@ -4,8 +4,9 @@ Each container starts from a pinned image id (never a tag) and is removed after 
 effort: a failed removal leaves a labelled container behind. It has no network, a read-only
 root, no way to gain privileges, a private root-owned ``/sandbox`` tmpfs with job-owned
 working folders, and memory, process and CPU limits. Its runner is root with only
-the SETUID, SETGID and CHOWN capabilities, which it needs to run the job as a non-root user
-with none. No host environment, mount or secret reaches a job; Docker still provides read-only
+the SETUID, SETGID, CHOWN and SYS_RESOURCE capabilities, which it needs to run the job as a
+non-root user with none and to outlive a job that runs out of memory. No host environment, mount
+or secret reaches a job; Docker still provides read-only
 ``/etc/resolv.conf``, ``/etc/hosts`` and ``/etc/hostname``. The host writes the job and reads
 the one reply line under a watchdog, so a container that never reads or never answers cannot
 hang the host.
@@ -13,8 +14,9 @@ hang the host.
 The host never makes up a job outcome: every outcome comes from the runner's reply, and any
 doubt becomes a result with ``error`` set, which never counts as one. A container that gave
 no reply and that Docker reports as OOM-killed is the error ``worker_oom``: the job runs with
-``oom_score_adj`` 1000, so a plain job overrun is reported by the runner, and a missing reply
-means the runner failed too, whether the job arranged it or the runner overran its share.
+``oom_score_adj`` 1000 and the runner is exempt while it waits for the job, so a job overrun is
+reported by the runner, and a missing reply means the runner itself ran out, as when the job
+leaves more output files than its share can hold.
 
 To hide start-up time the pool can keep warm spares: containers started for one exact
 command line whose runner waits for its job on stdin. A spare still runs exactly one job and
@@ -106,7 +108,7 @@ def container_argv(
         *docker, "run", "-i", "--name", name, "--label", LABEL, "--pull", "never",
         "--init=false", "--cgroupns", "private", "--runtime", runtime, "--network", "none",
         "--read-only", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID",
-        "--cap-add", "CHOWN",
+        "--cap-add", "CHOWN", "--cap-add", "SYS_RESOURCE",
         "--security-opt", "no-new-privileges", "--user", "0:0", "--ipc", "none",
         "--tmpfs", tmpfs, "--memory", f"{memory + decoding_mb}m",
         "--memory-swap", f"{memory + decoding_mb}m",

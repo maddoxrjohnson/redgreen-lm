@@ -24,7 +24,7 @@ CANARY = "RG_ESCAPE_CANARY"
 MEMORY_MB = 64
 
 PRELUDE = """
-import errno, json, os, signal, socket
+import contextlib, errno, itertools, json, os, signal, socket
 
 def errno_of(call, *args):
     try:
@@ -84,6 +84,16 @@ chunks = []
 while True:
     chunks.append(b"x" * 1_048_576)
     print(json.dumps({"held_mb": len(chunks)}), flush=True)
+""",
+    "files": """
+with contextlib.suppress(OSError), open("/proc/self/oom_score_adj", "w") as f:
+    f.write("0")
+for i in itertools.count():
+    fill(str(i), 16)
+""",
+    "outputs-too-big": """
+for i in range(64):
+    fill(str(i), 1)
 """,
     "disk": """
 work = errno_of(fill, "fill", 64)
@@ -145,6 +155,7 @@ def probe(
 
 
 def reply(result: SandboxResult) -> dict[str, object]:
+    assert result.stdout, result.model_dump_json()
     data: dict[str, object] = json.loads(result.stdout.splitlines()[-1])
     return data
 
@@ -177,6 +188,13 @@ def results(docker: None, canary: str) -> Results:
         "bomb": job("sh", "-c", "b() { b | b & }; b", processes=16, timeout_s=2),
         "detached": job("sh", "-c", "(sleep 100 &); setsid sleep 100 & exit 0", timeout_s=2),
         "memory": probe("memory", memory_mb=MEMORY_MB, timeout_s=10),
+        "files": probe("files", memory_mb=MEMORY_MB, disk_mb=1024, timeout_s=30),
+        "outputs-too-big": probe(
+            "outputs-too-big",
+            outputs=tuple(map(str, range(64))),
+            memory_mb=MEMORY_MB,
+            timeout_s=10,
+        ),
         "disk": probe("disk", disk_mb=8, timeout_s=10),
         "file": probe("file", file_mb=1, timeout_s=10),
         "cpu": probe("cpu", cpu_s=1, timeout_s=15),
@@ -249,6 +267,23 @@ def test_a_memory_hog_is_killed_as_out_of_memory(results: Results) -> None:
     assert (result.signal, result.oom_killed, result.timed_out, result.error) == (
         9, True, False, None,
     )  # fmt: skip
+
+
+def test_a_job_that_fills_the_memory_with_files_cannot_take_the_runner_down(
+    results: Results,
+) -> None:
+    # The files stay when the job is killed, and the job tries to be killed after the runner.
+    result = results["files"]
+    assert (result.signal, result.oom_killed, result.timed_out, result.error) == (
+        9, True, False, None,
+    ), result.model_dump_json()  # fmt: skip
+
+
+def test_a_runner_that_runs_out_of_memory_itself_is_killed_and_does_not_hang(
+    results: Results,
+) -> None:
+    # A hang would end at the watchdog of the host, as sandbox_timeout.
+    assert results["outputs-too-big"].error == "worker_oom"
 
 
 def test_the_disk_quota_holds_across_the_writable_folders(results: Results) -> None:

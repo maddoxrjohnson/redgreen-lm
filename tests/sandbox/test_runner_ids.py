@@ -96,6 +96,55 @@ def test_preexec_writes_the_oom_bias_before_the_ids_change_and_the_cwd_after(
     assert seen == [limit, oom, "ids", "chdir /sandbox/work/sub"]
 
 
+def test_preexec_fails_if_the_job_would_keep_the_runners_exemption(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runner, "_set_oom_score", mock.Mock(side_effect=PermissionError))
+    with pytest.raises(PermissionError):
+        runner._preexec([], Path("/"))()
+
+
+@pytest.mark.usefixtures("container")
+@pytest.mark.parametrize("argv", [["true"], ["/missing"]])
+def test_the_runner_is_exempt_from_oom_kills_only_around_the_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    seen: list[object] = []
+    real_spawn, real_collect = runner.spawn, runner.collect_outputs
+
+    def spawn(*args: Any) -> runner.Process | runner.ExecFailed:
+        seen.append("spawn")
+        return real_spawn(*args)
+
+    def collect(*args: Any) -> tuple[dict[str, str], list[str], list[str]]:
+        seen.append("collect")
+        return real_collect(*args)
+
+    monkeypatch.setattr(runner, "spawn", spawn)
+    monkeypatch.setattr(runner, "collect_outputs", collect)
+    monkeypatch.setattr(runner, "_set_oom_score", seen.append)
+    run_in_process(make_job(argv), tmp_path)
+    assert seen == [-1000, "spawn", 0, "collect"]
+
+
+def test_the_exemption_ends_when_the_job_cannot_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[int] = []
+    monkeypatch.setattr(runner, "_set_oom_score", seen.append)
+    monkeypatch.setattr(runner, "spawn", mock.Mock(side_effect=OSError))
+    assert run_in_process(make_job(["true"]), tmp_path).error == "spawn_error"
+    assert seen == [-1000, 0]
+
+
+def test_without_the_capability_the_oom_score_stays(monkeypatch: pytest.MonkeyPatch) -> None:
+    scores = mock.Mock(side_effect=PermissionError)
+    monkeypatch.setattr(runner, "_set_oom_score", scores)
+    with runner.exempt_from_oom_kills():
+        pass
+    scores.assert_called_once_with(-1000)
+
+
 @pytest.mark.parametrize(
     ("name", "value"),
     [("getresuid", (10001, 10001, 0)), ("getresgid", (0, 10001, 10001)), ("getgroups", [0])],

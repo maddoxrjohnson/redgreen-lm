@@ -29,7 +29,7 @@ def expected(disk: str, memory: str, pids: str, cpus: str) -> list[str]:
         "run", "-i", "--name", NAME, "--label", "redgreen-lm.sandbox=1", "--pull", "never",
         "--init=false", "--cgroupns", "private", "--runtime", "runc", "--network", "none",
         "--read-only", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID",
-        "--cap-add", "CHOWN",
+        "--cap-add", "CHOWN", "--cap-add", "SYS_RESOURCE",
         "--security-opt", "no-new-privileges", "--user", "0:0", "--ipc", "none",
         "--tmpfs", f"/sandbox:size={disk}m,nosuid,nodev,noexec,uid=0,gid=0,mode=0755",
         "--memory", f"{memory}m", "--memory-swap", f"{memory}m", "--pids-limit", pids,
