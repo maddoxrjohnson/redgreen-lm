@@ -22,7 +22,11 @@ types: ## Run the strict type checker
 # An area with no Python files yet is skipped.
 CORE_AREAS := src/redgreen_lm/common src/redgreen_lm/sandbox src/redgreen_lm/mutation tools/guard
 
-test: ## Run the test suite with coverage; check each core area against the floor
+# Python releases differ in the syntax trees they build, patch releases included, so the mutation
+# tests also run on this newer one. uv downloads it if it is missing.
+NEWER_PYTHON := 3.13.15
+
+test: ## Run the tests, check each core area's coverage, repeat the mutation tests on a newer Python
 	uv run --locked pytest --cov --cov-report=term-missing
 	@for area in $(CORE_AREAS); do \
 		test -n "$$(find "$$area" -name '*.py' 2>/dev/null)" \
@@ -32,6 +36,7 @@ test: ## Run the test suite with coverage; check each core area against the floo
 				"$$area" "$$total" >&2; exit 1; }; \
 		echo "coverage floor: $$area $$total%"; \
 	done
+	uv run --isolated --locked --python $(NEWER_PYTHON) pytest tests/mutation --no-cov
 
 smoke: ## Build the package and import it from the wheel in a clean environment
 	uv run --isolated --no-project --refresh-package redgreen-lm --with . \
