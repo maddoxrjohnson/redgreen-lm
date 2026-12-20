@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -14,9 +15,15 @@ def reply(job: dict[str, object], stdout: object = "", **fields: object) -> str:
 
 def answer(job: dict[str, object], mode: str, oom: Path, name: str) -> bytes:
     """The reply bytes of ``mode``; ``exact`` and ``huge`` give a valid reply of argv[1] bytes."""
-    if mode == "oom":
+    if mode == "flagged":  # Docker's flag set, but the runner did not end by SIGKILL
         oom.touch()
+        sys.exit(1)
+    if mode == "killed":  # SIGKILL without the flag: Docker missed the kernel's event
         sys.exit(137)
+    if mode == "terminated":  # SIGTERM, which only the host can send, without the flag
+        sys.exit(143)
+    if mode == "client-killed":  # the docker client itself ended by SIGKILL
+        os.kill(os.getpid(), signal.SIGKILL)
     if mode == "exit-125":
         sys.exit(125)
     if mode == "flood":
