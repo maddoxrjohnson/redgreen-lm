@@ -223,6 +223,7 @@ def test_dockerfile_and_lock_are_pinned() -> None:
 DOCKER_RUN = [
     "docker", "run", "-i", "--rm", "--network", "none", "--read-only", "--ipc", "none",
     "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "CHOWN",
+    "--cap-add", "SYS_RESOURCE",
     "--security-opt", "no-new-privileges", "--user", "0:0",
     "--pull", "never",
     "--tmpfs", "/sandbox:size=64m,nosuid,nodev,noexec,uid=0,gid=0,mode=0755",

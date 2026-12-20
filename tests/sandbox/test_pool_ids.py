@@ -34,8 +34,17 @@ os.mkdir("d", 0o700)
 fd = os.open("d/out", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 os.write(fd, b"written")
 os.close(fd)
-with open("/proc/self/oom_score_adj") as adj:
-    oom = adj.read().strip()
+def oom_score(pid):
+    with open(f"/proc/{pid}/oom_score_adj") as f:
+        return f.read().strip()
+
+def lower(value):
+    with open("/proc/self/oom_score_adj", "w") as f:
+        f.write(str(value))
+
+oom = {"job": oom_score("self"), "runner": oom_score(1),
+       "lower": [errno_of(lambda: lower(value)) for value in (-1000, 0, 999)],
+       "after": oom_score("self")}
 print(json.dumps({
     "me": {key: me[key] for key in ("Uid", "Gid", "Groups", "CapPrm", "CapEff", "CapAmb",
                                     "NoNewPrivs")},
@@ -76,11 +85,15 @@ def test_real_docker_runs_the_job_as_its_own_user_without_capabilities() -> None
         "CapAmb": "0" * 16,
         "NoNewPrivs": "1",
     }
-    assert seen["one"] == ["0\t0\t0\t0", "00000000000000c1"]
+    assert seen["one"] == ["0\t0\t0\t0", "00000000010000c1"]
     assert seen["errors"] == dict.fromkeys(
         ("setpriority", "sched_setscheduler", "prlimit", "kill"), "EPERM"
     )
-    assert (seen["oom"], seen["input"]) == ("1000", [10001, 10001])
+    # The kernel kills the job before the runner, and the job cannot change that.
+    assert seen["oom"] == {
+        "job": "1000", "runner": "-1000", "lower": ["EACCES"] * 3, "after": "1000",
+    }  # fmt: skip
+    assert seen["input"] == [10001, 10001]
     assert seen["cwd"] == "/sandbox/work/sub"
     assert seen["folders"] == [[0, 0, "0o755"], *[[10001, 10001, "0o755"]] * 3]
     # Killed at its deadline without CAP_KILL, long before the host's watchdog.
