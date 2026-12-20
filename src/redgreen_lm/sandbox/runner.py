@@ -661,38 +661,6 @@ def _settle(process: Process, status: Status | None) -> Status | None:
     return status
 
 
-TRACE: list[object] = []
-
-
-def _sample(label: str, pid: int, captures: Sequence[Capture]) -> None:
-    """Record the memory state of the cgroup (temporary diagnostics)."""
-    row: dict[str, object] = {"at": label, "t": round(time.monotonic(), 3)}
-    for name in ("memory.current", "memory.peak", "memory.max", "memory.events", "memory.stat"):
-        with contextlib.suppress(OSError):
-            text = (MEMORY_EVENTS.parent / name).read_text()
-            if name == "memory.stat":
-                keep = (
-                    "anon",
-                    "file",
-                    "kernel",
-                    "shmem",
-                    "file_mapped",
-                    "file_dirty",
-                    "file_writeback",
-                    "slab",
-                    "pgfault",
-                    "pgmajfault",
-                    "workingset_refault_file",
-                )
-                text = " ".join(x for x in text.splitlines() if x.split()[0] in keep)
-            row[name] = " ".join(text.split())
-    with contextlib.suppress(OSError):
-        row["cmd"] = len((PROC / str(pid) / "cmdline").read_bytes())
-        row["state"] = (PROC / str(pid) / "stat").read_text().split()[2]
-    row["read"] = [len(c.data) for c in captures]
-    TRACE.append(row)
-
-
 def _wait(
     process: Process,
     captures: Sequence[Capture],
@@ -707,8 +675,6 @@ def _wait(
         for fd, capture in zip((process.stdout, process.stderr), captures, strict=True):
             selector.register(fd, selectors.EVENT_READ, capture)
         while True:
-            if len(TRACE) < 60 and (not TRACE or time.monotonic() - TRACE[-1]["t"] > 0.04):  # type: ignore[index]
-                _sample("tick", process.pid, captures)
             _drain_ready(selector, POLL_S)
             status = _reap_main(process, status)
             oom = read_oom_kills(memory_events)
@@ -730,8 +696,6 @@ def _wait(
         until = time.monotonic() + KILL_WAIT_S
         while status is not None and selector.get_map() and time.monotonic() < until:
             _drain_ready(selector, POLL_S)
-        _sample("end", process.pid, captures)
-        TRACE.append({"open": len(selector.get_map()), "status": status, "cause": cause})
     return status, cause
 
 
@@ -770,7 +734,7 @@ def run_job(
             reply[cause] = True
     reply.update(
         stdout=out.text(),
-        stderr=err.text() + "\nTRACE " + json.dumps(TRACE),
+        stderr=err.text(),
         stdout_truncated=out.truncated,
         stderr_truncated=err.truncated,
         duration_ms=_ms_since(start),
