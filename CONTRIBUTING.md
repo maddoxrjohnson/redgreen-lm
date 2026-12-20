@@ -31,13 +31,16 @@ a smoke test that builds the package and imports it from the wheel, an audit of 
 dependencies and the leak guard. The coverage floor applies to `make test`: once to the combined
 total and once to each core area on its own (`CORE_AREAS` in the `Makefile`), so well-covered code
 cannot hide a weak area. A plain `uv run pytest` on a single test does not measure coverage.
+`make test` also repeats the mutation tests on a newer Python (`NEWER_PYTHON` in the `Makefile`),
+because Python releases differ in the syntax trees they build.
 `make format` applies the formatter and safe lint fixes. `make` with no target lists every
 target.
 
-`make smoke` may need network access: it builds the package and installs it in a clean
-environment, resolving the build and runtime dependencies afresh rather than from the lockfile,
-as a user's install would. `make audit` needs network access and a uv version with the `audit`
-command (0.12.17 or later; the command is still a preview feature).
+`make test` needs network access the first time, to download the newer Python and the locked
+packages for it. `make smoke` may need network access: it builds the package and installs it in a
+clean environment, resolving the build and runtime dependencies afresh rather than from the
+lockfile, as a user's install would. `make audit` needs network access and a uv version with the
+`audit` command (0.12.17 or later; the command is still a preview feature).
 
 ## Commits
 
@@ -55,10 +58,10 @@ command (0.12.17 or later; the command is still a preview feature).
 Keep pull requests small and focused on one change. Changes to shared files such as
 `pyproject.toml`, `uv.lock` or the guard policy are easier to review in their own pull request.
 
-Continuous integration runs the `make` targets above on every pull request, with Python 3.12,
-and scans the tree and the full history with the leak guard. For a pull request, the guard and
-its policy are taken from the default branch, not from the pull request. A change to
-`tools/guard/` therefore applies to later pull requests, not to the one that makes it.
+Continuous integration runs the `make` targets above on every pull request, with Python 3.12
+except where noted, and scans the tree and the full history with the leak guard. For a pull
+request, the guard and its policy are taken from the default branch, not from the pull request.
+A change to `tools/guard/` therefore applies to later pull requests, not to the one that makes it.
 
 A pull request that changes a sensitive path waits for the maintainer's `owner-approved`
 label. Sensitive paths are `.github/`, the leak guard and its hooks, `.gitignore` and
