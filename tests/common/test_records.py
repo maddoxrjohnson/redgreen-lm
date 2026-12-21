@@ -13,6 +13,7 @@ from record_samples import (
     all_records,
     generation,
     json_values,
+    mutant_run,
     score,
     system,
     task,
@@ -22,9 +23,13 @@ from record_samples import (
 from redgreen_lm.common.hashing import JsonValue, content_id, is_content_id
 from redgreen_lm.common.records import (
     ANY_RECORD_ADAPTER,
+    OUTPUT_TAIL_CHARS,
     REQUIRE_ID,
     GenerationParams,
     GenerationRecord,
+    MutantRunRecord,
+    MutantStatus,
+    MutantVerdict,
     Record,
     RelativePath,
     ScoreRecord,
@@ -33,6 +38,7 @@ from redgreen_lm.common.records import (
     Usage,
     VerificationRecord,
 )
+from redgreen_lm.mutation.equivalence import Verdict
 
 OTHER_ID = content_id("something else")
 BASE_FIELDS = {"schema_version", "kind", "id", "meta"}
@@ -41,6 +47,7 @@ MODELS: list[type[BaseModel]] = [
     GenerationRecord,
     VerificationRecord,
     ScoreRecord,
+    MutantRunRecord,
     SystemSpec,
     GenerationParams,
     Usage,
@@ -98,7 +105,51 @@ CHANGES: dict[type[Record], tuple[Callable[..., Record], dict[str, Any]]] = {
             "details": {"n": 1},
         },
     ),
+    MutantRunRecord: (
+        mutant_run,
+        {
+            "task_id": OTHER_ID,
+            "input_id": OTHER_ID,
+            "path": "pkg/other.py",
+            "operator": "comparison",
+            "start_line": 2,
+            "start_column": 1,
+            "end_line": 4,
+            "end_column": 20,
+            "original": "*",
+            "replacement": "/",
+            "verdict": "duplicate",
+            "status": "survived",
+            "duration_ms": 1.0,
+            "output_tail": "other",
+            "job_id": OTHER_ID,
+        },
+    ),
 }
+MUTANT_IDENTITY = {
+    "input_id", "path", "operator", "start_line", "start_column", "end_line", "end_column",
+    "original", "replacement",
+}  # fmt: skip
+NOT_RUN: dict[str, Any] = {
+    "verdict": "equivalent",
+    "status": None,
+    "duration_ms": None,
+    "job_id": None,
+    "output_tail": "",
+}
+BARE_MUTANT: dict[str, Any] = {
+    "task_id": task().id,
+    "input_id": task().input_id,
+    "path": "pkg/calc.py",
+    "operator": "arithmetic",
+    "start_line": 3,
+    "start_column": 12,
+    "end_line": 3,
+    "end_column": 13,
+    "original": "+",
+    "replacement": "-",
+    "verdict": "equivalent",
+}  # a record that is not run, with every run field left at its default
 SYSTEM_CHANGES: dict[str, Any] = {
     "backend": "other",
     "engine_version": "0.9",
@@ -150,6 +201,18 @@ def test_golden_ids() -> None:
             score().id,
             "sha256:5feddf58c79ce3577446582a4200c889d070d3fdc07a4bec8719ab3298923d95",
         ),
+        "mutant_run().id": (
+            mutant_run().id,
+            "sha256:0c6cabfefa925f4110d1d85a3c8af4cd8552880b14f56047fa0f28ceab161d43",
+        ),
+        "MutantRunRecord(<not run>).id": (
+            MutantRunRecord(**BARE_MUTANT).id,  # run fields at their defaults
+            "sha256:8cc5a3a9ca6b9c08e321d23253f65011bc5c175aa97ce837489b9bf76e02b7b3",
+        ),
+        "mutant_run().mutant_id": (
+            mutant_run().mutant_id,
+            "sha256:342ecda9962d86844f80363310c20fc1b8af8a359162b8e49ef710c99536149b",
+        ),
     }
     for name, (actual, golden) in expected.items():
         assert actual == golden, name
@@ -180,7 +243,11 @@ def test_changing_a_hashed_field_changes_the_id(
     changes = {field: value}
     if field == "error":
         changes["finish_reason"] = "error"
-    assert factory(**changes).id != factory().id
+    baseline = factory()
+    if factory is mutant_run and field == "verdict":
+        changes = NOT_RUN | changes  # the run fields must follow the verdict
+        baseline = factory(**NOT_RUN)  # so compare with a record that differs only in verdict
+    assert factory(**changes).id != baseline.id
 
 
 @pytest.mark.parametrize(("field", "value"), SYSTEM_CHANGES.items())
@@ -258,7 +325,9 @@ def test_tampered_record_is_rejected_on_load(record: Record) -> None:
     data = record.model_dump(mode="json")
     data["meta"] = {"note": "meta can change freely"}
     assert type(record).model_validate_json(json.dumps(data)).id == record.id
-    data[next(k for k in ("dataset", "output_text", "verifier", "metric") if k in data)] = "x"
+    data[
+        next(k for k in ("dataset", "output_text", "verifier", "metric", "operator") if k in data)
+    ] = "x"
     with pytest.raises(ValidationError, match="content id mismatch"):
         type(record).model_validate_json(json.dumps(data))
     with pytest.raises(ValidationError, match="content id mismatch"):
@@ -506,6 +575,92 @@ def test_system_id_is_stable() -> None:
 
 def test_id_schema_has_no_placeholder_default() -> None:
     assert "default" not in TaskRecord.model_json_schema()["properties"]["id"]
+
+
+def test_mutant_run_samples_cover_every_status_and_verdict() -> None:
+    records = [mutant_run(status=status) for status in get_args(MutantStatus)]
+    records += [
+        mutant_run(**NOT_RUN | {"verdict": verdict}) for verdict in get_args(MutantVerdict)[1:]
+    ]
+    assert {r.status for r in records} == {*get_args(MutantStatus), None}
+    assert {r.verdict for r in records} == set(get_args(MutantVerdict))
+    for record in records:
+        assert ANY_RECORD_ADAPTER.validate_json(record.model_dump_json()) == record
+
+
+def test_mutant_run_verdicts_are_the_mutation_verdicts() -> None:
+    assert set(get_args(MutantVerdict)) == {verdict.value for verdict in Verdict}
+
+
+def test_mutant_run_boundaries_are_valid() -> None:
+    assert mutant_run(end_column=12).end_column == 12  # an empty span
+    assert mutant_run(start_line=1, start_column=1, end_line=1, end_column=1).start_line == 1
+    assert mutant_run(output_tail="x" * OUTPUT_TAIL_CHARS).output_tail
+    assert mutant_run(output_tail="").status == "killed"  # a run may print nothing
+    assert mutant_run(end_line=4, end_column=1).end_column == 1  # later line, earlier column
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"start_column": 14}, "ends before it starts"),
+        ({"start_line": 4}, "ends before it starts"),
+        ({"start_line": 0}, "greater than 0"),
+        ({"start_column": 0}, "greater than 0"),
+        ({"end_line": 0, "end_column": 20}, "greater than 0"),
+        ({"end_column": 0}, "greater than 0"),
+        ({"replacement": "+"}, "must differ"),
+        ({"original": "", "replacement": ""}, "must differ"),
+        ({"output_tail": "x" * (OUTPUT_TAIL_CHARS + 1)}, "at most 4000 characters"),
+        ({"verdict": "equivalent"}, "status must be set exactly"),
+        ({"verdict": "duplicate"}, "status must be set exactly"),
+        ({"verdict": "compile_error"}, "status must be set exactly"),
+        (NOT_RUN | {"verdict": "distinct"}, "status must be set exactly"),
+        ({"status": "survived", "duration_ms": None}, "duration_ms must be set"),
+        (NOT_RUN | {"duration_ms": 1.0}, "duration_ms must be set"),
+        ({"status": "survived", "job_id": None}, "job_id must be set"),
+        (NOT_RUN | {"job_id": OTHER_ID}, "job_id must be set"),
+        (NOT_RUN | {"output_tail": "x"}, "output_tail must be empty"),
+        (NOT_RUN | {"verdict": "bogus"}, "Input should be 'distinct'"),
+        ({"status": "passed"}, "Input should be 'killed'"),
+        ({"operator": ""}, "at least 1 character"),
+        ({"task_id": "x"}, "should match pattern"),
+        ({"input_id": "x"}, "should match pattern"),
+        ({"duration_ms": -1.0}, "greater than or equal to 0"),
+        ({"path": "/abs.py"}, "normalised"),
+        ({"job_id": "not-an-id"}, "job_id"),
+    ],
+)
+def test_mutant_run_rules(changes: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        mutant_run(**changes)
+
+
+def test_mutant_id_ignores_the_run() -> None:
+    base = mutant_run()
+    reruns: list[dict[str, Any]] = [
+        {"status": "survived"},
+        {"duration_ms": 9.0},
+        {"output_tail": "other"},
+        {"job_id": OTHER_ID},
+        {"task_id": OTHER_ID},
+        NOT_RUN,
+        {"meta": {"host": "a"}},
+    ]
+    for changes in reruns:
+        changed = mutant_run(**changes)
+        assert changed.mutant_id == base.mutant_id, changes
+        assert changed.id != base.id or "meta" in changes, changes
+    assert base.mutant_id != base.id
+    assert set(MutantRunRecord.model_fields) - BASE_FIELDS - MUTANT_IDENTITY == {
+        "task_id", "verdict", "status", "duration_ms", "output_tail", "job_id",
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize("field", sorted(MUTANT_IDENTITY))
+def test_changing_an_identifying_field_changes_the_mutant_id(field: str) -> None:
+    value = CHANGES[MutantRunRecord][1][field]
+    assert mutant_run(**{field: value}).mutant_id != mutant_run().mutant_id
 
 
 def test_ids_work_for_new_record_kinds() -> None:

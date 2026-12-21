@@ -25,7 +25,7 @@ from redgreen_lm.common.records import Record, TaskRecord
 def test_round_trip(tmp_path: Path) -> None:
     target = tmp_path / "records.jsonl"
     records = all_records()
-    assert write_records(target, records) == 4
+    assert write_records(target, records) == len(records)
     assert list(read_any_records(target)) == records
     lines = target.read_bytes().split(b"\n")
     assert lines[-1] == b""
