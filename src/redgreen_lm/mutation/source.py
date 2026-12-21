@@ -2,7 +2,10 @@
 
 import ast
 import re
+import warnings
 from bisect import bisect_right
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 _NEWLINE = re.compile(r"\r\n|\r|\n")
@@ -12,6 +15,19 @@ _NEWLINE = re.compile(r"\r\n|\r|\n")
 _FILLER = r"(?:[\s\\()]++|#[^\r\n]*+)*+"
 # The same between the two words of one operator, where no parenthesis can stand.
 _WORD_GAP = r"(?:[\s\\]++|#[^\r\n]*+)++"
+
+
+@contextmanager
+def quiet_compiler() -> Iterator[None]:
+    """Ignore ``SyntaxWarning`` inside the block, then restore the caller's warning filters.
+
+    The parser and compiler warn about valid code, such as an invalid escape in a string or
+    ``x is 1``; each mutant of such code would otherwise print the warning again, or raise it
+    under ``-W error``. Like ``warnings.catch_warnings``, this is not thread-safe.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        yield
 
 
 @dataclass(frozen=True, slots=True)
