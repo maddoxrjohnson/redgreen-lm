@@ -16,7 +16,7 @@ from redgreen_lm.mutation import (
     statement,
     validation,
 )
-from redgreen_lm.mutation.source import Mutant
+from redgreen_lm.mutation.source import Mutant, quiet_compiler
 
 _FAMILIES: dict[str, Callable[[str], tuple[Mutant, ...]]] = {
     comparison.OPERATOR_NAME: comparison.comparison_boundary_mutants,
@@ -41,7 +41,8 @@ def mutate(source: str, operators: Iterable[str] | None = None) -> tuple[Mutant,
     Mutants are ordered by where the replaced text starts, then where it ends, then the family's
     place in ``FAMILIES``, then the family's own order. A mutant whose source text equals the
     original or an earlier mutant's is dropped, so each distinct source text comes out once, under
-    the operator that came first in that order.
+    the operator that came first in that order. Parsing ignores ``SyntaxWarning``, so code with an
+    invalid escape prints nothing, even under ``-W error``; the caller's filters are restored.
 
     Args:
         source: Python source text.
@@ -70,11 +71,12 @@ def mutate(source: str, operators: Iterable[str] | None = None) -> tuple[Mutant,
     if unknown:
         listed = ", ".join(map(repr, unknown))
         raise ValueError(f"unknown operator names: {listed}; known: {', '.join(_FAMILIES)}")
-    ast.parse(source)
     found: list[Mutant] = []
-    for name, family in _FAMILIES.items():
-        if name in chosen:
-            found.extend(family(source))
+    with quiet_compiler():
+        ast.parse(source)
+        for name, family in _FAMILIES.items():
+            if name in chosen:
+                found.extend(family(source))
     found.sort(key=lambda m: (m.start.line, m.start.column, m.end.line, m.end.column))
     seen = {source}
     kept: list[Mutant] = []
