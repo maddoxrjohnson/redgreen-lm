@@ -35,6 +35,7 @@ Name = Annotated[str, StringConstraints(min_length=1)]
 
 NonNegInt = Annotated[int, Field(ge=0)]
 NonNegFloat = Annotated[float, Field(ge=0)]
+PositiveInt = Annotated[int, Field(gt=0)]
 
 _DRIVE = re.compile(r"^[A-Za-z]:")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]")
@@ -90,6 +91,15 @@ Track = Literal["ci_diagnosis", "test_generation"]
 
 FinishReason = Literal["stop", "length", "refusal", "error"]
 """Why a generation stopped."""
+
+MutantVerdict = Literal["distinct", "equivalent", "duplicate", "compile_error"]
+"""How a mutant's bytecode compares with the original's and earlier mutants'; distinct ones run."""
+
+MutantStatus = Literal["killed", "survived", "timeout", "runtime_error", "error"]
+"""How the tests fared against a mutant that ran."""
+
+OUTPUT_TAIL_CHARS = 4000
+"""Most characters of test output a ``MutantRunRecord`` keeps."""
 
 REQUIRE_ID = {"require_id": True}
 """Validation context under which a record without an id is rejected; the readers pass it."""
@@ -344,8 +354,90 @@ class ScoreRecord(Record):
     details: dict[str, JsonValue] = Field(default_factory=dict)
 
 
+class MutantRunRecord(Record):
+    """The outcome of running a task's tests against one mutant of its code.
+
+    Lines and columns start at 1, columns count code points and the end is exclusive, as in
+    ``redgreen_lm.mutation.source.Position``.
+
+    Attributes:
+        task_id: Id of the task whose code was mutated.
+        input_id: ``TaskRecord.input_id`` of that task, so that fixing the task's gold answer,
+            split, lineage or license does not change ``mutant_id``.
+        path: The mutated file within the task's files.
+        operator: Name of the mutation operator.
+        start_line: Line where the replaced text starts.
+        start_column: Column where the replaced text starts.
+        end_line: Line where the replaced text ends.
+        end_column: Column where the replaced text ends, exclusive.
+        original: The replaced text.
+        replacement: The text put in its place; it differs from ``original``.
+        verdict: The bytecode verdict; only a ``"distinct"`` mutant is run. The values are
+            those of ``redgreen_lm.mutation.equivalence.Verdict``.
+        status: How the tests fared, set exactly when ``verdict`` is ``"distinct"``.
+        duration_ms: Time the run took in milliseconds, set exactly when ``status`` is.
+        output_tail: The end of the test output, at most ``OUTPUT_TAIL_CHARS`` characters;
+            empty when the mutant did not run.
+        job_id: ``SandboxJob.job_id`` of the run, set exactly when ``status`` is (a job was
+            submitted even when the sandbox then failed).
+    """
+
+    kind: Literal["mutant_run"] = "mutant_run"
+    task_id: ContentId
+    input_id: ContentId
+    path: RelativePath
+    operator: Name
+    start_line: PositiveInt
+    start_column: PositiveInt
+    end_line: PositiveInt
+    end_column: PositiveInt
+    original: str
+    replacement: str
+    verdict: MutantVerdict
+    status: MutantStatus | None = None
+    duration_ms: NonNegFloat | None = None
+    output_tail: Annotated[str, Field(max_length=OUTPUT_TAIL_CHARS)] = ""
+    job_id: ContentId | None = None
+
+    @model_validator(mode="after")
+    def _check_run(self) -> Self:
+        """Check the span, the replacement and which run fields go with the verdict."""
+        if (self.start_line, self.start_column) > (self.end_line, self.end_column):
+            raise ValueError("the span ends before it starts")
+        if self.original == self.replacement:
+            raise ValueError("replacement must differ from original")
+        if (self.status is not None) != (self.verdict == "distinct"):
+            raise ValueError('status must be set exactly when verdict is "distinct"')
+        if (self.duration_ms is not None) != (self.status is not None):
+            raise ValueError("duration_ms must be set exactly when status is set")
+        if (self.job_id is not None) != (self.status is not None):
+            raise ValueError("job_id must be set exactly when status is set")
+        if self.output_tail and self.status is None:
+            raise ValueError("output_tail must be empty when the mutant did not run")
+        return self
+
+    @property
+    def mutant_id(self) -> str:
+        """Content id of the mutant alone, whichever operators are enabled and however it ran.
+
+        It does not change with the status, duration, output, job id, verdict or task id, so
+        editing a task's gold answer, split, lineage or license leaves it unchanged.
+        """
+        return content_id(
+            {
+                "input_id": self.input_id,
+                "path": self.path,
+                "operator": self.operator,
+                "start": [self.start_line, self.start_column],
+                "end": [self.end_line, self.end_column],
+                "original": self.original,
+                "replacement": self.replacement,
+            }
+        )
+
+
 AnyRecord = Annotated[
-    TaskRecord | GenerationRecord | VerificationRecord | ScoreRecord,
+    TaskRecord | GenerationRecord | VerificationRecord | ScoreRecord | MutantRunRecord,
     Field(discriminator="kind"),
 ]
 """Any concrete record, told apart by its ``kind``."""

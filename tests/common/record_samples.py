@@ -8,6 +8,7 @@ from redgreen_lm.common.hashing import JsonValue, content_id
 from redgreen_lm.common.records import (
     GenerationParams,
     GenerationRecord,
+    MutantRunRecord,
     ScoreRecord,
     SystemSpec,
     TaskRecord,
@@ -94,5 +95,28 @@ def score(**changes: Any) -> ScoreRecord:
     return ScoreRecord(**(fields | changes))
 
 
-def all_records() -> list[TaskRecord | GenerationRecord | VerificationRecord | ScoreRecord]:
-    return [task(), generation(), verification(), score()]
+def mutant_run(**changes: Any) -> MutantRunRecord:
+    fields: dict[str, Any] = {
+        "task_id": task().id,
+        "input_id": task().input_id,
+        "path": "pkg/calc.py",
+        "operator": "arithmetic",
+        "start_line": 3,
+        "start_column": 12,
+        "end_line": 3,
+        "end_column": 13,
+        "original": "+",
+        "replacement": "-",
+        "verdict": "distinct",
+        "status": "killed",
+        "duration_ms": 41.5,
+        "output_tail": "1 failed, 2 passed in 0.04s",
+        "job_id": content_id("job"),
+    }
+    return MutantRunRecord(**(fields | changes))
+
+
+def all_records() -> list[
+    TaskRecord | GenerationRecord | VerificationRecord | ScoreRecord | MutantRunRecord
+]:
+    return [task(), generation(), verification(), score(), mutant_run()]
