@@ -3,7 +3,7 @@
 import ast
 from itertools import pairwise
 
-from redgreen_lm.mutation.source import Mutant, SourceText
+from redgreen_lm.mutation.source import Edit, Mutant, SourceText
 
 OPERATOR_NAME = "negated_condition"
 """``Mutant.operator`` of every mutant this module makes."""
@@ -36,7 +36,7 @@ def negated_condition_mutants(source: str) -> tuple[Mutant, ...]:
             not; decode such files as ``utf-8-sig``.
     """
     text = SourceText(source)
-    edits: list[tuple[tuple[int, int], str]] = []
+    edits: list[Edit] = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Compare):
             operands = pairwise([node.left, *node.comparators])
@@ -47,12 +47,9 @@ def negated_condition_mutants(source: str) -> tuple[Mutant, ...]:
             if isinstance(test, ast.Compare):
                 continue
             start, end = text.node_span(test)
-            # In "if-x:" the keyword touches the test and would run into the "not".
-            space = " " if source[start - 1].isalnum() else ""
-            edits.append(((start, end), f"{space}not ({source[start:end]})"))
-    return tuple(
-        text.replace(OPERATOR_NAME, span, replacement) for span, replacement in sorted(edits)
-    )
+            # In "if-x:" the keyword would run into the "not".
+            edits.append(((start, end), text.apart(start, f"not ({source[start:end]})")))
+    return text.mutants(OPERATOR_NAME, edits)
 
 
 def _tests(node: ast.AST) -> list[ast.expr]:

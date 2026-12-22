@@ -31,7 +31,7 @@ def comparison_boundary_mutants(source: str) -> tuple[Mutant, ...]:
             not; decode such files as ``utf-8-sig``.
     """
     text = SourceText(source)
-    edits = sorted(
+    edits = (
         (text.operator_span(left, symbols[0], right), symbols[1])
         for node in ast.walk(ast.parse(source))
         if isinstance(node, ast.Compare)
@@ -40,4 +40,4 @@ def comparison_boundary_mutants(source: str) -> tuple[Mutant, ...]:
         )
         if (symbols := _BOUNDARY.get(type(op)))
     )
-    return tuple(text.replace(OPERATOR_NAME, span, replacement) for span, replacement in edits)
+    return text.mutants(OPERATOR_NAME, edits)
