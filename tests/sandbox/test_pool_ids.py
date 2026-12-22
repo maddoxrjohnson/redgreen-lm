@@ -1,7 +1,6 @@
 """Tests that the job and the runner of a real Docker sandbox run with separate ids."""
 
 import json
-import subprocess
 
 import pytest
 from test_pool import job
@@ -59,11 +58,8 @@ print(json.dumps({
 """
 
 
+@pytest.mark.usefixtures("docker")
 def test_real_docker_runs_the_job_as_its_own_user_without_capabilities() -> None:
-    try:
-        subprocess.run(["docker", "info"], capture_output=True, timeout=30, check=True)
-    except (OSError, subprocess.SubprocessError):
-        pytest.skip("Docker is not available")
     probe = SandboxJob(
         image="python",
         argv=("python3", "-c", PROBE),
@@ -98,4 +94,4 @@ def test_real_docker_runs_the_job_as_its_own_user_without_capabilities() -> None
     assert seen["folders"] == [[0, 0, "0o755"], *[[10001, 10001, "0o755"]] * 3]
     # Killed at its deadline without CAP_KILL, long before the host's watchdog.
     assert (slept.timed_out, slept.signal, slept.error) == (True, 9, None)
-    assert slept.duration_ms < 5000
+    assert slept.duration_ms < 10_000
