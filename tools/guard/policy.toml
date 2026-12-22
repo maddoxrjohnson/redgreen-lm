@@ -118,7 +118,7 @@ max_file_bytes = 1048576
 # High-signal secret shapes. Matches are reported by name only, never by value.
 [[secret]]
 name = "private key block"
-pattern = '-----BEGIN[ A-Z0-9_-]*PRIVATE KEY( BLOCK)?-----'
+pattern = '-----BEGIN[ A-Z0-9_-]{0,64}PRIVATE KEY( BLOCK)?-----'
 
 [[secret]]
 name = "AWS access key id"
