@@ -1,8 +1,6 @@
 """Real-container regressions for decoding near-limit jobs."""
 
 import hashlib
-import os
-import subprocess
 
 import pytest
 
@@ -10,14 +8,9 @@ from redgreen_lm.sandbox.api import MAX_FILES_BYTES, SandboxJob, SandboxLimits
 from redgreen_lm.sandbox.pool import DockerSandbox
 
 
+@pytest.mark.usefixtures("docker")
 @pytest.mark.parametrize(("prefix", "fill"), [("", "x"), ("é", "x"), ("😀", "x"), ("😀", "\\")])
 def test_near_limit_files_fit_the_runners_memory_share(prefix: str, fill: str) -> None:
-    try:
-        subprocess.run(["docker", "info"], capture_output=True, timeout=30, check=True)
-    except (OSError, subprocess.SubprocessError):
-        if os.environ.get("REQUIRE_DOCKER") == "1":
-            pytest.fail("REQUIRE_DOCKER is set, but Docker is not available")
-        pytest.skip("Docker is not available")
     # Leave room for JSON metadata even when every file character needs escaping.
     size = MAX_FILES_BYTES - 65_536
     content = prefix + fill * (size - len(prefix.encode()))

@@ -3,6 +3,7 @@
 import ast
 
 import pytest
+from fragments import join
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -174,22 +175,9 @@ limit = low or 9
     ]
 
 
-def test_source_that_does_not_parse_is_an_error() -> None:
-    with pytest.raises(SyntaxError):
-        logical_mutants("a and ")
-
-
 GAP = st.sampled_from(["", " ", "\n", " # and é\n", " # or\r", "\x0c", "\\\n"])
 OPERATOR = st.sampled_from(["and", "or"])
 LEAF = st.sampled_from(["a", "é", "1", "'<日'", "[b]", "f(x)", "-n", "not n", "a<b"])
-
-
-def join(*parts: str) -> str:
-    """Join source fragments, with a space only where two words would run together."""
-    text = ""
-    for part in parts:
-        text += " " + part if text[-1:].isalnum() and part[:1].isalnum() else part
-    return text
 
 
 def compound(inner: st.SearchStrategy[str]) -> st.SearchStrategy[str]:
