@@ -9,7 +9,7 @@ import ast
 import io
 import re
 import tokenize
-from collections.abc import Iterable, Set
+from collections.abc import Iterable, Mapping, Set
 from itertools import combinations
 
 from redgreen_lm.mutation.source import quiet_compiler
@@ -60,29 +60,52 @@ def cluster(records: Iterable[CorpusRecord]) -> dict[str, str]:
     their number: about two seconds for 1,300.
 
     Raises:
-        ValueError: if the code of a record cannot be compared, with the record's id: it is
-            nested too deeply, or an f-string has an escaped character that ``ast.unparse``
-            does not escape again.
+        ValueError: as ``code_runs``.
     """
-    clusters: dict[str, str] = {}
-    compared: dict[str, tuple[Set[tuple[str, ...]], Set[str]]] = {}
-    for record in records:
-        clusters[record.id] = record.id
-        try:
-            tokens = _tokens(record.code)
-        except (RecursionError, SyntaxError, tokenize.TokenError, UnicodeEncodeError) as error:
-            raise ValueError(f"cannot compare the code of record {record.id}: {error}") from error
-        runs = zip(*(tokens[start:] for start in range(SHINGLE_TOKENS)), strict=False)
-        words = set(re.findall(r"\w+", record.description.lower())) - COMMON_WORDS
-        compared[record.id] = (set(runs), words)
-    for (one, first), (other, second) in combinations(compared.items(), 2):
-        if _alike(first[0], second[0], CODE_THRESHOLD) or _alike(
-            first[1], second[1], WORDS_THRESHOLD
-        ):
-            new, old = sorted((clusters[one], clusters[other]))
-            if new != old:
-                clusters.update((key, new) for key, value in clusters.items() if value == old)
-    return clusters
+    compared = {
+        record.id: (
+            code_runs(record),
+            set(re.findall(r"\w+", record.description.lower())) - COMMON_WORDS,
+        )
+        for record in records
+    }
+    return link(
+        {one: one for one in compared},
+        (
+            (one, other)
+            for (one, first), (other, second) in combinations(compared.items(), 2)
+            if _alike(first[0], second[0], CODE_THRESHOLD)
+            or _alike(first[1], second[1], WORDS_THRESHOLD)
+        ),
+    )
+
+
+def link(clusters: Mapping[str, str], pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """Return clusters, by record id, after joining the two clusters of each pair of record ids.
+
+    A joined cluster gets the smaller of the two cluster ids.
+    """
+    linked = dict(clusters)
+    for one, other in pairs:
+        new, old = sorted((linked[one], linked[other]))
+        if new != old:
+            linked.update((key, new) for key, value in linked.items() if value == old)
+    return linked
+
+
+def code_runs(record: CorpusRecord) -> set[tuple[str, ...]]:
+    """Return the runs of ``SHINGLE_TOKENS`` tokens in the part of a record's code that counts.
+
+    Raises:
+        ValueError: if the code cannot be compared, with the record's id: it is nested too
+            deeply, or an f-string has an escaped character that ``ast.unparse`` does not
+            escape again.
+    """
+    try:
+        tokens = _tokens(record.code)
+    except (RecursionError, SyntaxError, tokenize.TokenError, UnicodeEncodeError) as error:
+        raise ValueError(f"cannot compare the code of record {record.id}: {error}") from error
+    return set(zip(*(tokens[start:] for start in range(SHINGLE_TOKENS)), strict=False))
 
 
 def _alike[T](first: Set[T], second: Set[T], threshold: float) -> bool:
