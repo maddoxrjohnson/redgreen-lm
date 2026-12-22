@@ -1,1 +1,1 @@
-"""Mutation engine: small deliberate defects, applied to Python source one at a time."""
+"""Mutation testing: small deliberate defects in Python source, test runs on them, and reports."""

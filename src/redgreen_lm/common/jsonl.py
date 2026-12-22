@@ -135,6 +135,8 @@ def read_records[R: Record](path: Path | str, record_type: type[R]) -> Iterator[
 def read_any_records(path: Path | str) -> Iterator[AnyRecord]:
     """Yield the records in a JSONL file, each validated as whichever record its kind names.
 
+    Read a file of reports with ``read_records``; a ``Report`` is not an ``AnyRecord``.
+
     Raises:
         RecordFileError: as for ``read_records``.
         OSError: if the file cannot be opened or read.

@@ -2,9 +2,9 @@
 
 import ast
 import copy
-import re
 
 import pytest
+from fragments import offset
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -277,12 +277,6 @@ def sources(draw: st.DrawFn) -> str:
     lines = draw(st.lists(call(2), min_size=1, max_size=3))
     text = "def é():\n" + "".join(f"    x = {line}\n" for line in lines)
     return text.replace("\n", draw(NEWLINE))
-
-
-def offset(source: str, position: Position) -> int:
-    """Convert a position to a text offset, splitting lines as the Python parser does."""
-    starts = [0, *(match.end() for match in re.finditer(r"\r\n|\r|\n", source))]
-    return starts[position.line - 1] + position.column - 1
 
 
 @given(sources())
