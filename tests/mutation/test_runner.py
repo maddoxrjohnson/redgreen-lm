@@ -459,19 +459,12 @@ CLAMP_TEST += "    assert clamp(-3) == 0\n"
 
 
 @pytest.fixture(scope="module")
-def docker() -> Iterator[DockerSandbox]:
-    try:
-        subprocess.run(["docker", "info"], capture_output=True, timeout=30, check=True)
-    except (OSError, subprocess.SubprocessError):
-        # Set where Docker is known to run, so the test cannot skip quietly there.
-        if os.environ.get("REQUIRE_DOCKER") == "1":
-            pytest.fail("REQUIRE_DOCKER is set, but Docker is not available")
-        pytest.skip("Docker is not available")
-    with DockerSandbox(workers=min(2, os.cpu_count() or 1)) as sandbox:
-        yield sandbox
+def sandbox(docker: None) -> Iterator[DockerSandbox]:
+    with DockerSandbox(workers=min(2, os.cpu_count() or 1)) as pool:
+        yield pool
 
 
-def test_real_baseline(docker: DockerSandbox) -> None:
+def test_real_baseline(sandbox: DockerSandbox) -> None:
     passing = Target(TASK, INPUT, {"m.py": CLAMP, "test_m.py": CLAMP_TEST}, "m.py")
     failing = Target(
         TASK, INPUT, {"m.py": CLAMP.replace("> 0", "> 9"), "test_m.py": CLAMP_TEST}, "m.py"
@@ -483,17 +476,17 @@ def test_real_baseline(docker: DockerSandbox) -> None:
         {"m.py": CLAMP, "test_m.py": CLAMP_TEST.replace("clamp\n", "nope\n", 1)},
         "m.py",
     )
-    baselines = [run_baseline(docker, t) for t in (passing, failing, empty, broken)]
+    baselines = [run_baseline(sandbox, t) for t in (passing, failing, empty, broken)]
     assert [b.reason for b in baselines] == [None, "tests_failed", "no_tests", "runtime_error"]
     assert baselines[3].result.exit_code == 2
 
 
-def test_real_mutants(docker: DockerSandbox) -> None:
+def test_real_mutants(sandbox: DockerSandbox) -> None:
     clamp = Target(TASK, INPUT, {"m.py": CLAMP, "test_m.py": CLAMP_TEST}, "m.py")
-    baseline = run_baseline(docker, clamp)
+    baseline = run_baseline(sandbox, clamp)
     assert baseline.passed, baseline.result.stdout + baseline.result.stderr
     operators = ("changed_return", "comparison_boundary")
-    records = list(run_mutants(docker, clamp, baseline, operators=operators, batch=2))
+    records = list(run_mutants(sandbox, clamp, baseline, operators=operators, batch=2))
     assert [(r.replacement, r.verdict, r.status) for r in records] == [
         ("None", "distinct", "killed"),
         (">=", "distinct", "survived"),
