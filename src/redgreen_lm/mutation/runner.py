@@ -27,8 +27,14 @@ from redgreen_lm.sandbox.api import (
     SandboxResult,
 )
 
-DEFAULT_ARGV = ("python", "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider")
-"""The test command: pytest, stopping at the first failure, writing no cache."""
+DEFAULT_ARGV = ("python", "-m", "pytest", "-q", "--maxfail=0", "-p", "no:cacheprovider")
+"""The test command: pytest, running every test and writing no cache.
+
+``--maxfail=0`` undoes an ``-x`` in the target's own pytest settings: with that flag and two or
+more test files, pytest exits 1 for a file that it cannot import, so a crash would look like a
+failing test. The tests after a failing one run too, and the job ends as they do if one of them
+crashes the process or runs into the timeout.
+"""
 
 JOB_ENV = MappingProxyType({"PYTHONDONTWRITEBYTECODE": "1", "PYTHONHASHSEED": "0"})
 """Environment of every job, so runs are repeatable."""
@@ -53,7 +59,8 @@ class Target:
         files: Workspace path to text of every file the tests need, the code included; stored
             as a read-only copy.
         path: The file to mutate; one of ``files``.
-        argv: The test command, run in the workspace root.
+        argv: The test command, run in the workspace root. Its exit codes must mean what those
+            of ``DEFAULT_ARGV`` do.
         image: Short name of the sandbox image.
 
     Raises:
@@ -135,7 +142,9 @@ def mutant_status(result: SandboxResult) -> MutantStatus:
 
     A sandbox error is ``error``; a timeout is ``timeout``, even when the job was then killed by
     a signal; OOM or a signal is ``runtime_error``; exit 0 is ``survived``; exit 1 (a failing
-    test) is ``killed``; any other exit, such as a collection error, is ``runtime_error``.
+    test) is ``killed``; any other exit, such as a collection error, is ``runtime_error``. A
+    few crashes also exit 1: one inside a fixture, one of a module that pytest itself imports,
+    and one at import when the target's pytest settings go on after collection errors.
     """
     if result.error is not None:
         return "error"
