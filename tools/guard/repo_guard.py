@@ -70,7 +70,8 @@ MODE_SUBMODULE = "160000"
 REGULAR_MODES = ("100644", "100755")
 OID_RE = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 ZERO_OID_RE = re.compile(r"0{40}(0{24})?")
-IDENT_RE = re.compile(r"(?P<name>.*?) ?<(?P<email>[^<>]*)>(?: .*)?")
+# Only the date that git writes, a timestamp and a time zone, may follow the address.
+IDENT_RE = re.compile(r"(?P<name>[^<>\n]*?) ?<(?P<email>[^<>]*)>(?: [0-9]{1,12} [+-][0-9]{4})?")
 COMMIT_HEADERS = ("tree", "parent", "author", "committer", "encoding", "gpgsig", "gpgsig-sha256")
 TAG_HEADERS = ("object", "type", "tag", "tagger")
 SIGNATURE_HEADERS = ("gpgsig", "gpgsig-sha256")
@@ -282,6 +283,32 @@ def text_views(data: bytes) -> tuple[str, ...]:
         return (data.decode("utf-8-sig"),)
     except UnicodeDecodeError:
         return data.decode("utf-8-sig", "replace"), data.decode("latin-1")
+
+
+def message_views(data: bytes) -> tuple[str, ...]:
+    """Return the views of free text, an object message or an exempt binary to scan.
+
+    Text without a NUL byte or a leading UTF-16 byte-order mark has the views of
+    ``text_views``. Otherwise the views without NUL bytes and every UTF-16 and UTF-32
+    decoding are added, from each possible start, because wide text can follow other text.
+    Where one holds byte-order marks or NUL characters, a view without them is added too, so
+    they can neither split a word nor join two.
+    """
+    views = text_views(data)
+    marks = (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)
+    if b"\0" not in data and not data.startswith(marks):
+        return views
+    narrow = data.replace(b"\0", b"")
+    for mark in marks:
+        narrow = narrow.replace(mark, b"")
+    views += text_views(narrow)
+    for encoding, width in (("utf-16", 2), ("utf-32", 4)):
+        for order in ("le", "be"):
+            for start in range(width):
+                view = data[start:].decode(f"{encoding}-{order}", "replace")
+                clean = view.replace("\ufeff", "").replace("\0", "")
+                views += (clean,) if clean == view else (view, clean)
+    return views
 
 
 def _looks_like_text(text: str, mostly_ascii: bool) -> bool:
@@ -560,18 +587,20 @@ def private_terms_sources() -> list[tuple[Path, str]]:
     return sources
 
 
+def read_terms_file(path: Path, label: str) -> tuple[PrivateTerm, ...]:
+    """Read and parse one private terms file."""
+    try:
+        return parse_private_terms(path.read_text(encoding="utf-8"), label)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise GuardError(f"cannot read a configured private terms file: {exc}") from exc
+
+
 def read_private_terms() -> tuple[PrivateTerm, ...] | None:
     """Return the union of all configured terms, or None when none is configured."""
     sources = private_terms_sources()
     if not sources:
         return None
-    terms: list[PrivateTerm] = []
-    for path, label in sources:
-        try:
-            terms += parse_private_terms(path.read_text(encoding="utf-8"), label)
-        except (OSError, UnicodeDecodeError) as exc:
-            raise GuardError(f"cannot read a configured private terms file: {exc}") from exc
-    return tuple(terms)
+    return tuple(term for path, label in sources for term in read_terms_file(path, label))
 
 
 def load_private_terms(require: bool) -> tuple[PrivateTerm, ...]:
@@ -752,8 +781,11 @@ def header_value_ok(key: str, value: str) -> bool:
     """Return True if an allowed header's value has the expected shape.
 
     Identity headers and tag names are checked by the identity and name rules.
-    Signatures must be well-formed armour; the name rules check their contents.
+    Signatures must be well-formed armour; the name rules check their contents. Git writes
+    no NUL byte in a header, and one could hide text from those rules.
     """
+    if "\0" in value:
+        return False
     if key in ("tree", "parent", "object"):
         return OID_RE.fullmatch(value) is not None
     if key == "type":
@@ -790,8 +822,7 @@ class Scanner:
         redacted when the violations are formatted; the rule id, the fixed reason
         wording and the line number are never redacted.
         """
-        globs = self.policy.exempt.get(rule, ())
-        if path is not None and any(fnmatch.fnmatchcase(path, g) for g in globs):
+        if path is not None and self._exempt(rule, path):
             return
         record = (rule, location, reason, line_number)
         if record not in self.violations:
@@ -928,6 +959,9 @@ class Scanner:
         candidate = path.lower() if lower else path
         return any(fnmatch.fnmatchcase(candidate, g) for g in globs)
 
+    def _exempt(self, rule: str, path: str) -> bool:
+        return self._glob_any(path, self.policy.exempt.get(rule, ()))
+
     def _prose_allowed(self, path: str) -> bool:
         policy = self.policy
         return (
@@ -968,7 +1002,12 @@ class Scanner:
         self.check_name(path, path, "path", path)
 
     def scan_entries(self, entries: Iterable[Entry]) -> None:
-        """Apply path rules to entries and queue their text for the content rules."""
+        """Apply path rules to entries and queue their text for the content rules.
+
+        Contents are left out only when a path rule rejects the entry. An exemption lifts
+        that rule alone, so an exempt large file, binary or symbolic link is read in full,
+        whatever its size, and gets every content rule.
+        """
         policy = self.policy
         unique = sorted(set(entries), key=lambda e: (e.path, e.oid))
         sizes = object_sizes(e.oid for e in unique if e.mode != MODE_SUBMODULE)
@@ -976,8 +1015,13 @@ class Scanner:
         for entry in unique:
             size = sizes.get(entry.oid)
             self.check_path(entry.path, entry.mode, size)
-            if entry.mode in REGULAR_MODES and (
-                (size or 0) <= policy.max_file_bytes or self._large_allowed(entry.path)
+            if (
+                entry.mode in REGULAR_MODES
+                or (entry.mode == MODE_SYMLINK and self._exempt("symlink", entry.path))
+            ) and (
+                (size or 0) <= policy.max_file_bytes
+                or self._large_allowed(entry.path)
+                or self._exempt("large-file", entry.path)
             ):
                 readable.append(entry)
         contents = read_objects(e.oid for e in readable)
@@ -985,7 +1029,11 @@ class Scanner:
             data = contents[entry.oid]
             views = decode_blob(data)
             target = Target(entry.path, entry.path)
-            if views is None and self._glob_any(entry.path, policy.binary_allow_globs, lower=True):
+            if views is None and self._exempt("binary", entry.path):
+                views = message_views(data)
+            elif views is None and self._glob_any(
+                entry.path, policy.binary_allow_globs, lower=True
+            ):
                 views = nul_free_views(data)
             if views is not None:
                 self.add_views(entry.oid, views, target)
@@ -1027,7 +1075,7 @@ class Scanner:
         for commit, raw in read_objects(commit_list).items():
             headers, body = parse_object(raw)
             label = f"commit {commit[:12]}"
-            views = text_views(body)
+            views = message_views(body)
             self.add_views(text_key(views[0]), views, Target(f"{label} message"))
             self.check_headers(label, headers, COMMIT_HEADERS)
             for role in ("author", "committer"):
@@ -1043,7 +1091,7 @@ class Scanner:
                 break
             headers, body = parse_object(read_objects([oid])[oid])
             label = f"tag {oid[:12]}"
-            views = text_views(body)
+            views = message_views(body)
             self.add_views(text_key(views[0]), views, Target(f"{label} message"))
             self.check_headers(label, headers, TAG_HEADERS)
             for block in TAG_SIGNATURE_RE.split(decode_text(body))[1:]:
@@ -1224,7 +1272,7 @@ def cmd_message(args: argparse.Namespace) -> int:
         raw = Path(args.file).read_bytes()
     except OSError as exc:
         raise GuardError(f"cannot read commit message file: {exc}") from exc
-    views = text_views(raw)
+    views = message_views(raw)
 
     def collect(scanner: Scanner) -> None:
         scanner.add_views(text_key(views[0]), views, Target("commit-message"))
@@ -1310,7 +1358,7 @@ def cmd_text(args: argparse.Namespace) -> int:
     """Check free text from stdin (titles, bodies, branch names, release notes)."""
 
     def collect(scanner: Scanner) -> None:
-        views = text_views(sys.stdin.buffer.read())
+        views = message_views(sys.stdin.buffer.read())
         scanner.add_views(text_key(views[0]), views, Target(args.label))
 
     return run_scan(args, collect)
@@ -1437,11 +1485,20 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             checks.append((ok, message))
     checks.append((shutil.which("gitleaks") is not None, "gitleaks is on PATH"))
     if args.expect_private_terms:
+        # Hooks also run in shells without the environment variable, so the file named in
+        # the git configuration must be usable on its own.
         try:
-            ok = bool(read_private_terms())
+            configured = git_config("guard.privateTermsFile")
+            ok = bool(configured and read_terms_file(Path(configured).expanduser(), "terms"))
+            ok = ok and bool(read_private_terms())
         except GuardError:
             ok = False
-        checks.append((ok, "private terms files are configured, readable and non-empty"))
+        checks.append(
+            (
+                ok,
+                "private terms files (guard.privateTermsFile) are set, readable and non-empty",
+            )
+        )
     for ok, description in checks:
         print(f"{'ok  ' if ok else 'FAIL'} {description}")
     return EXIT_CLEAN if all(ok for ok, _ in checks) else EXIT_VIOLATIONS
