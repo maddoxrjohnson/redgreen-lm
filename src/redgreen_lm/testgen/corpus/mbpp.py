@@ -6,6 +6,7 @@ CC-BY-4.0. Each assert becomes one test function, so tests can be told apart by 
 """
 
 import ast
+from pathlib import Path
 from typing import Annotated
 
 from pydantic import BaseModel, Field
@@ -13,10 +14,12 @@ from pydantic import BaseModel, Field
 from redgreen_lm.common.records import STRICT_CONFIG
 from redgreen_lm.mutation.source import quiet_compiler
 from redgreen_lm.testgen.corpus.base import FUNCTIONS, Corpus, CorpusRecord
+from redgreen_lm.testgen.corpus.download import PinnedFile
 
-MBPP_URL = (
-    "https://raw.githubusercontent.com/google-research/google-research/"
-    "f82046ba5aabbbb427dbfd38a254d26bff08b533/mbpp/mbpp.jsonl"
+MBPP = PinnedFile(
+    url="https://raw.githubusercontent.com/google-research/google-research/"
+    "f82046ba5aabbbb427dbfd38a254d26bff08b533/mbpp/mbpp.jsonl",
+    sha256="sha256:ccf64ceae9c5403bf50a044cb6d505bfd2a2963ee58338ba268fd65beab92a9f",
 )
 """The full dataset, not its hand-checked subset."""
 
@@ -35,6 +38,16 @@ class _Row(BaseModel):
     test_setup_code: str
     test_list: tuple[str, ...]
     challenge_test_list: tuple[str, ...]
+
+
+def load_mbpp(directory: Path | str) -> Corpus:
+    """Return MBPP as a corpus, downloading ``mbpp.jsonl`` into directory if it is not there.
+
+    Raises:
+        ValueError: if the file is not the pinned one.
+        OSError: if the download fails or the file cannot be read or written.
+    """
+    return parse_mbpp(MBPP.fetch(Path(directory) / "mbpp.jsonl").read_bytes().decode("utf-8"))
 
 
 def parse_mbpp(text: str) -> Corpus:
@@ -79,7 +92,7 @@ def _record(row: _Row, names: list[str], entry_point: str) -> CorpusRecord:
         dataset="mbpp",
         source_id=str(row.task_id),
         source_split=next(name for last, name in SPLITS if row.task_id <= last),
-        source_url=MBPP_URL,
+        source_url=MBPP.url,
         license="CC-BY-4.0",
         description=row.text,
         code=_module(row.code),
