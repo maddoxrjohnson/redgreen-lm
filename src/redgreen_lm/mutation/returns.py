@@ -2,7 +2,7 @@
 
 import ast
 
-from redgreen_lm.mutation.source import Mutant, SourceText
+from redgreen_lm.mutation.source import Edit, Mutant, SourceText
 
 OPERATOR_NAME = "changed_return"
 """``Mutant.operator`` of every mutant this module makes."""
@@ -16,7 +16,8 @@ def changed_return_mutants(source: str) -> tuple[Mutant, ...]:
     keyword, such as the list in ``return[1]``, becomes `` None`` so the two words stay apart.
 
     A bare ``return`` and a literal value (``None``, ``...``, numbers, strings, bytes, ``True``
-    and ``False``) are left alone: the constant family already changes the literals. A minus sign
+    and ``False``) are left alone. The constant family changes most literals; ``None``, ``...``,
+    imaginary numbers and floats too large to grow by 1 get no mutant there either. A minus sign
     is not part of a number, so ``return -1`` is changed, and so are an f-string and a tuple of
     literals. Returns are changed at every depth, including in nested functions, methods,
     generators and ``async`` functions. ``yield``, ``yield from`` and a ``lambda`` body are not
@@ -32,7 +33,7 @@ def changed_return_mutants(source: str) -> tuple[Mutant, ...]:
             not; decode such files as ``utf-8-sig``.
     """
     text = SourceText(source)
-    edits: list[tuple[tuple[int, int], str]] = []
+    edits: list[Edit] = []
     for node in ast.walk(ast.parse(source)):
         if not isinstance(node, ast.Return) or node.value is None:
             continue
@@ -40,7 +41,5 @@ def changed_return_mutants(source: str) -> tuple[Mutant, ...]:
             continue
         start, end = text.node_span(node.value)
         # The value starts right after the "n" of "return" in "return[1]".
-        edits.append(((start, end), " None" if source[start - 1].isalnum() else "None"))
-    return tuple(
-        text.replace(OPERATOR_NAME, span, replacement) for span, replacement in sorted(edits)
-    )
+        edits.append(((start, end), text.apart(start, "None")))
+    return text.mutants(OPERATOR_NAME, edits)

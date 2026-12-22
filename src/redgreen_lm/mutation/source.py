@@ -4,9 +4,15 @@ import ast
 import re
 import warnings
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+
+type Span = tuple[int, int]
+"""The start and end offsets of a stretch of source text, the end exclusive."""
+
+type Edit = tuple[Span, str]
+"""A stretch of source text and what to put in its place."""
 
 _NEWLINE = re.compile(r"\r\n|\r|\n")
 
@@ -76,7 +82,7 @@ class SourceText:
         self.text = text
         self._line_starts = [0, *(match.end() for match in _NEWLINE.finditer(text))]
 
-    def node_span(self, node: ast.expr | ast.stmt | ast.pattern) -> tuple[int, int]:
+    def node_span(self, node: ast.expr | ast.stmt | ast.pattern) -> Span:
         """Return the start and end offsets of a node, without any parentheses around it.
 
         Raises:
@@ -89,7 +95,7 @@ class SourceText:
             self._offset(node.end_lineno, node.end_col_offset),
         )
 
-    def operator_span(self, left: ast.expr, symbol: str, right: ast.expr) -> tuple[int, int]:
+    def operator_span(self, left: ast.expr, symbol: str, right: ast.expr) -> Span:
         """Return the start and end offsets of the operator ``symbol`` between two operands.
 
         The two words of ``is not`` and ``not in`` may have whitespace, line continuations and
@@ -108,7 +114,22 @@ class SourceText:
             raise ValueError(f"no single {symbol!r} in {self.text[gap_start:gap_end]!r}")
         return match.span(1)
 
-    def replace(self, operator: str, span: tuple[int, int], replacement: str) -> Mutant:
+    def apart(self, start: int, replacement: str) -> str:
+        """Return ``replacement``, with a space first if the text before ``start`` needs one.
+
+        A keyword or number can touch the text to replace, as in ``if-x`` and ``0and x``. The
+        space is added when both of the characters that would meet are alphanumeric.
+        """
+        touches = self.text[start - 1 : start].isalnum() and replacement[:1].isalnum()
+        return f" {replacement}" if touches else replacement
+
+    def mutants(self, operator: str, edits: Iterable[Edit]) -> tuple[Mutant, ...]:
+        """Return one mutant per edit, in source order, with each replacement put in as given."""
+        return tuple(
+            self.replace(operator, span, replacement) for span, replacement in sorted(edits)
+        )
+
+    def replace(self, operator: str, span: Span, replacement: str) -> Mutant:
         """Return the mutant that puts ``replacement`` in place of the text at ``span``."""
         start, end = span
         return Mutant(

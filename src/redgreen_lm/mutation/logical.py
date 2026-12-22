@@ -3,7 +3,7 @@
 import ast
 from itertools import pairwise
 
-from redgreen_lm.mutation.source import Mutant, SourceText
+from redgreen_lm.mutation.source import Edit, Mutant, SourceText
 
 OPERATOR_NAME = "logical"
 """``Mutant.operator`` of every mutant this module makes."""
@@ -31,17 +31,14 @@ def logical_mutants(source: str) -> tuple[Mutant, ...]:
             not; decode such files as ``utf-8-sig``.
     """
     text = SourceText(source)
-    edits: list[tuple[tuple[int, int], str]] = []
+    edits: list[Edit] = []
     for node in ast.walk(ast.parse(source)):
         if not isinstance(node, ast.BoolOp):
             continue
         symbol, replacement = _SWAPS[type(node.op)]
         for left, right in pairwise(node.values):
             start, end = text.operator_span(left, symbol, right)
-            # A number can touch the operator. "0and x" must not become "0or x", where "0o"
-            # starts an octal number, nor "0x1or x" become "0x1and x", where "a" is a digit.
-            space = " " if source[start - 1].isalnum() else ""
-            edits.append(((start, end), space + replacement))
-    return tuple(
-        text.replace(OPERATOR_NAME, span, replacement) for span, replacement in sorted(edits)
-    )
+            # "0and x" must not become "0or x", where "0o" starts an octal number, nor "0x1or x"
+            # become "0x1and x", where "a" is a digit.
+            edits.append(((start, end), text.apart(start, replacement)))
+    return text.mutants(OPERATOR_NAME, edits)
