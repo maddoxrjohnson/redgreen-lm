@@ -53,13 +53,16 @@ def cluster(records: Iterable[CorpusRecord]) -> dict[str, str]:
     reaches, so two records in it can be less similar than the thresholds.
 
     Names that the code chose itself do not count, nor do the names of keyword arguments, imports,
-    annotations, docstrings and comments.
+    annotations, docstrings and comments. A few rare names still do, such as those of attributes
+    that are set in a class body.
 
     The result does not depend on the order of the records. The time grows with the square of
     their number: about two seconds for 1,300.
 
     Raises:
-        ValueError: if the code of a record is nested too deeply to be compared.
+        ValueError: if the code of a record cannot be compared, with the record's id: it is
+            nested too deeply, or an f-string has an escaped character that ``ast.unparse``
+            does not escape again.
     """
     clusters: dict[str, str] = {}
     compared: dict[str, tuple[Set[tuple[str, ...]], Set[str]]] = {}
@@ -67,8 +70,8 @@ def cluster(records: Iterable[CorpusRecord]) -> dict[str, str]:
         clusters[record.id] = record.id
         try:
             tokens = _tokens(record.code)
-        except RecursionError as error:
-            raise ValueError(f"the code of record {record.id} is nested too deeply") from error
+        except (RecursionError, SyntaxError, tokenize.TokenError, UnicodeEncodeError) as error:
+            raise ValueError(f"cannot compare the code of record {record.id}: {error}") from error
         runs = zip(*(tokens[start:] for start in range(SHINGLE_TOKENS)), strict=False)
         words = set(re.findall(r"\w+", record.description.lower())) - COMMON_WORDS
         compared[record.id] = (set(runs), words)
@@ -124,8 +127,9 @@ def _tokens(code: str) -> list[str]:
 def _bindings(tree: ast.AST) -> tuple[set[str], set[str], dict[str, str]]:
     """Return the names that the code chose, its own attributes and methods, and its imports.
 
-    The imports map each name to the dotted path of what it stands for, so that every way to
-    import something looks the same: ``path.join``, ``os.path.join`` and ``join``.
+    The imports map each name to the dotted path of what it stands for, so that different ways to
+    import something look the same: ``path.join``, ``os.path.join`` and ``join``. They still differ
+    if the code also assigns an attribute of the same name, such as ``self.path``.
     """
     own: set[str] = set()
     members: set[str] = set()

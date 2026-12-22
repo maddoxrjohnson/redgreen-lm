@@ -18,9 +18,8 @@ from redgreen_lm.mutation.source import quiet_compiler
 from redgreen_lm.testgen.corpus.base import (
     Corpus,
     CorpusRecord,
-    bound_names,
     module_text,
-    names_in,
+    needed_names,
 )
 from redgreen_lm.testgen.corpus.download import PinnedFile
 
@@ -97,7 +96,7 @@ def parse_bigcodebench(text: str) -> Corpus:
             if missing := (_imported(code) | _imported(tests)) - STANDARD_LIBRARY:
                 skipped[row.task_id] = f"needs {', '.join(sorted(missing))}"
             else:
-                records.append(_record(row, source, _needed(code, tests, row.entry_point)))
+                records.append(_record(row, source, needed_names(code, tests, row.entry_point)))
         except (SyntaxError, ValueError) as error:
             raise ValueError(f"BigCodeBench line {number}: {error}") from error
     return Corpus(tuple(records), skipped)
@@ -129,15 +128,3 @@ def _imported(module: ast.Module) -> set[str]:
         elif isinstance(node, ast.ImportFrom):
             imported.add("." if node.level or not node.module else node.module.split(".")[0])
     return imported
-
-
-def _needed(code: ast.Module, tests: ast.Module, entry_point: str) -> list[str]:
-    """Return the names that the tests use and only the code binds, sorted.
-
-    The tests were written to run in the same module as the code, so many of them rely on its
-    imports and constants.
-    """
-    needed = names_in(tests) & bound_names(code) - bound_names(tests)
-    if entry_point not in needed:
-        raise ValueError(f"the tests do not use {entry_point!r} of the code")
-    return sorted(needed)
