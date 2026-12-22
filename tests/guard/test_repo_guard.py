@@ -7,7 +7,6 @@ file itself contains nothing secret-shaped.
 from __future__ import annotations
 
 import base64
-import importlib.util
 import os
 import shutil
 import struct
@@ -15,7 +14,6 @@ import subprocess
 import sys
 import time
 import tomllib
-import types
 import zlib
 from collections.abc import Callable
 from pathlib import Path
@@ -27,7 +25,14 @@ from conftest import (
     IDENTITY_EMAIL,
     REPO_ROOT,
     TEST_EMAIL,
+    ZERO,
     Repo,
+    commit_unchecked,
+    fake_aws_key,
+    fake_email,
+    fake_gitleaks_only_token,
+    fake_home_path,
+    load_guard_module,
     make_repo,
     output,
 )
@@ -35,7 +40,6 @@ from conftest import (
 PRIVATE_TERM = "bluefalcon" + "-internal"
 LATIN_TERM = "caf" + "é" + "-noir"
 ENV_ONLY_TERM = "greenheron" + "-draft"
-ZERO = "0" * 40
 SCISSORS = "# " + "-" * 24 + " >8 " + "-" * 24
 SCISSORS_NOTE = "# Do not modify or remove the line above.\n# Everything below it will be ignored."
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + bytes(range(64))
@@ -50,31 +54,14 @@ def fake_github_token() -> str:
     return "gh" + "p_" + ("a1B2c3D4e5" * 4)[:36]
 
 
-def fake_gitleaks_only_token() -> str:
-    """A payment-provider key shape covered by gitleaks' default rules, not the built-ins."""
-    return "sk" + "_live_" + "51" + "Abc123Xyz9" * 3
-
-
 def key_block_label() -> str:
     """The armour label of an OpenSSH key block, split so this file passes the guard."""
     return "OPENSSH PRIVATE" + " KEY"
 
 
-def fake_email() -> str:
-    return "jane.doe" + "@" + "corp-mail" + ".io"
-
-
-def fake_home_path() -> str:
-    return "/" + "home" + "/" + "alice" + "/projects/run.log"
-
-
 def fake_aws_key_line() -> str:
     line = "key " + "AKIA" + "Q7X2" * 4 + "\n"
     return line if len(line) % 2 == 0 else " " + line
-
-
-def fake_aws_key() -> str:
-    return "AKIA" + "Q7X2" * 4
 
 
 def co_author_line() -> str:
@@ -120,27 +107,9 @@ def add_remote(repo: Repo, tmp_path: Path, name: str = "remote.git") -> Path:
     return remote
 
 
-def commit_unchecked(repo: Repo, files: dict[str, str | bytes], message: str = "feat: x") -> None:
-    """Commit bypassing the local hooks, as a careless or hostile user could."""
-    for rel, content in files.items():
-        repo.write(rel, content)
-        repo.git("add", "-f", "--", rel)
-    repo.git("commit", "-q", "--no-verify", "-m", message)
-
-
 def assert_rejected(proc: subprocess.CompletedProcess[str], rule: str) -> None:
     assert proc.returncode != 0, output(proc)
     assert f"{rule}: " in output(proc), output(proc)
-
-
-def load_guard_module() -> types.ModuleType:
-    spec = importlib.util.spec_from_file_location("repo_guard_under_test", GUARD)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 # ------------------------------------------------------------------ positive control
@@ -268,11 +237,6 @@ def test_private_term_regex_in_content_rejected(terms_repo: Repo) -> None:
     assert "codename" not in output(proc).lower()
 
 
-def test_private_term_in_file_name_rejected(terms_repo: Repo) -> None:
-    proc = terms_repo.add_commit({f"src/{PRIVATE_TERM}.txt": "x\n"})
-    assert_rejected(proc, "private-term")
-
-
 def test_required_private_terms_missing_exits_2(repo: Repo, tmp_path: Path) -> None:
     repo.write("src/a.py", "x = 1\n")
     repo.git("add", "src/a.py")
@@ -381,9 +345,7 @@ def test_latin1_text_matches_non_ascii_term(terms_repo: Repo) -> None:
 
 @pytest.mark.parametrize("path", [f"notes-{PRIVATE_TERM}/x.txt", f"src/{PRIVATE_TERM}.txt"])
 def test_private_term_in_path_never_printed(terms_repo: Repo, path: str) -> None:
-    terms_repo.write(path, "x\n")
-    terms_repo.git("add", "-f", "--", path)
-    proc = terms_repo.guard("staged")
+    proc = terms_repo.add_commit({path: "x\n"})
     assert_rejected(proc, "private-term")
     assert PRIVATE_TERM.lower() not in output(proc).lower()
 
@@ -874,6 +836,13 @@ def test_text_starting_with_a_format_marker_is_still_scanned(repo: Repo, prefix:
     assert_rejected(proc, "gitleaks")
     assert "text:2: gitleaks rule" in output(proc)
     assert "unscannable" not in output(proc)
+    assert token not in output(proc)
+
+
+def test_gitleaks_allow_comment_does_not_hide_a_secret(repo: Repo) -> None:
+    token = fake_gitleaks_only_token()
+    proc = repo.guard("text", stdin=f"charge {token} # gitleaks" + ":allow\n")
+    assert_rejected(proc, "gitleaks: text:1")
     assert token not in output(proc)
 
 
@@ -1403,6 +1372,78 @@ def test_follow_tags_push_is_checked(terms_repo: Repo, tmp_path: Path) -> None:
     terms_repo.git("tag", "-a", "v1", "-m", "release for " + PRIVATE_TERM)
     proc = terms_repo.git("push", "--follow-tags", "origin", "main", check=False)
     assert_rejected(proc, "private-term")
+
+
+# ------------------------------------------------------ staged and committed changes
+
+
+def record_change(repo: Repo, how: str, env: dict[str, str] | None = None) -> list[str]:
+    """Leave the index staged or commit it unchecked; return the guard command that reads it."""
+    if how == "staged":
+        return ["staged"]
+    repo.git("commit", "-q", "--no-verify", "-m", "feat: x", env=env)
+    return ["range", "HEAD~1..HEAD"]
+
+
+@pytest.mark.parametrize("how", ["staged", "committed"])
+def test_file_that_becomes_a_symlink_is_rejected(repo: Repo, how: str) -> None:
+    commit_unchecked(repo, {"src/a.cfg": "x = 1\n"})
+    path = repo.path / "src" / "a.cfg"
+    path.unlink()
+    path.symlink_to("target.cfg")
+    repo.git("add", "-f", "--", "src/a.cfg")
+    proc = repo.guard(*record_change(repo, how))
+    assert_rejected(proc, "symlink: src/a.cfg")
+
+
+@pytest.mark.parametrize("how", ["staged", "committed"])
+def test_symlink_that_becomes_a_file_is_scanned(repo: Repo, how: str) -> None:
+    path = repo.path / "src" / "a.cfg"
+    path.parent.mkdir()
+    path.symlink_to("target.cfg")
+    repo.git("add", "-f", "--", "src/a.cfg")
+    repo.git("commit", "-q", "--no-verify", "-m", "feat: link")
+    path.unlink()
+    repo.write("src/a.cfg", "owner " + fake_email() + "\n")
+    repo.git("add", "-f", "--", "src/a.cfg")
+    proc = repo.guard(*record_change(repo, how))
+    assert_rejected(proc, "personal-data: src/a.cfg:1")
+
+
+@pytest.mark.parametrize("how", ["staged", "committed"])
+def test_submodule_is_rejected_when_git_ignores_submodules(repo: Repo, how: str) -> None:
+    head = commit_unchecked(repo, {"src/a.py": "x = 1\n"})
+    repo.git("update-index", "--add", "--cacheinfo", f"160000,{head},src/module")
+    args = record_change(repo, how)
+    # git diff-tree applies submodule.<name>.ignore only to a submodule that .gitmodules names.
+    repo.write(".gitmodules", '[submodule "module"]\n\tpath = src/module\n\turl = ./module\n')
+    repo.git("config", "submodule.module.ignore", "all")
+    repo.git("config", "diff.ignoreSubmodules", "all")
+    assert_rejected(repo.guard(*args), "submodule: src/module")
+
+
+@pytest.mark.parametrize("how", ["staged", "committed"])
+def test_committer_is_checked_when_the_author_is_allowed(repo: Repo, how: str) -> None:
+    commit_unchecked(repo, {"src/a.py": "x = 1\n"})
+    repo.write("src/b.py", "y = 1\n")
+    repo.git("add", "src/b.py")
+    env = dict(repo.env, GIT_COMMITTER_EMAIL=TEST_EMAIL)
+    proc = repo.guard(*record_change(repo, how, env), env=env)
+    assert_rejected(proc, "identity")
+    assert "committer: e-mail is not an allowed no-reply address" in output(proc)
+    assert "author" not in output(proc)
+
+
+def test_content_added_only_by_a_merge_commit_is_scanned(repo: Repo) -> None:
+    commit_unchecked(repo, {"src/a.py": "x = 1\n"})
+    repo.git("checkout", "-q", "-b", "feature")
+    commit_unchecked(repo, {"src/b.py": "y = 1\n"})
+    repo.git("checkout", "-q", "main")
+    commit_unchecked(repo, {"src/c.py": "z = 1\n"})
+    repo.git("merge", "-q", "--no-commit", "feature")
+    commit_unchecked(repo, {"src/merged.cfg": "owner " + fake_email() + "\n"})
+    assert len(repo.git("rev-parse", "HEAD^@").stdout.split()) == 2
+    assert_rejected(repo.guard("history"), "personal-data: src/merged.cfg:1")
 
 
 # ------------------------------------------------------------------ installed copy
