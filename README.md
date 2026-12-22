@@ -12,7 +12,7 @@ open-weight base model:
 
 The project is in early development. There are no results, no trained adapters and no released
 packages yet. The repository currently holds the parts that the data and evaluation pipelines
-will be built on: a sandbox for running untrusted code, a mutation engine for Python, the record
+will be built on: a sandbox for running untrusted code, mutation testing for Python, the record
 and report schemas, and the development tooling.
 
 ## Repository layout
@@ -22,7 +22,7 @@ src/redgreen_lm/
   common/          record schemas, content ids, JSONL files and cost metering
   backends/        the interface to inference backends, with a stub for tests
   sandbox/         runs untrusted code in locked-down Docker containers
-  mutation/        makes mutants of Python code and marks the equivalent ones
+  mutation/        makes mutants of Python code, runs tests on them and reports the results
   report/          the schema of evaluation reports
 tests/             the test suite
 tools/             scripts that time a training run, locally or on Modal
@@ -52,8 +52,9 @@ python3 tools/guard/repo_guard.py install
 ```
 
 The hooks run an installed copy of the guard, so run the command again after you pull
-changes to `tools/guard/` or `tools/hooks/`. `python3 tools/guard/repo_guard.py doctor` shows
-whether the installed copy is current.
+changes to `tools/guard/` or `tools/hooks/`. Run it again after you move or rename the
+repository folder too: until then, git skips the hooks without a message.
+`python3 tools/guard/repo_guard.py doctor` shows whether the hooks run and are current.
 
 ## Contributing and security
 

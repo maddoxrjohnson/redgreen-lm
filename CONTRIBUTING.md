@@ -15,8 +15,9 @@ python3 tools/guard/repo_guard.py install
 
 The second command installs the leak guard's git hooks. They check every commit and push.
 The hooks run an installed copy of the guard, so run the command again after you pull changes
-to `tools/guard/` or `tools/hooks/`; `python3 tools/guard/repo_guard.py doctor` shows whether
-the installed copy is current.
+to `tools/guard/` or `tools/hooks/`. Run it again after you move or rename the repository
+folder too: until then, git skips the hooks without a message.
+`python3 tools/guard/repo_guard.py doctor` shows whether the hooks run and are current.
 
 ## Checks
 
