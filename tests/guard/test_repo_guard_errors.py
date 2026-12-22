@@ -8,20 +8,31 @@ unexpected exception) load the script as a module and call it in-process.
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import os
+import shlex
 import shutil
 import stat
-import sys
 import tomllib
 import types
 from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import GUARD, IDENTITY_EMAIL, REPO_ROOT, Repo, clean_env, output
+from conftest import (
+    IDENTITY_EMAIL,
+    REPO_ROOT,
+    ZERO,
+    Repo,
+    clean_env,
+    commit_unchecked,
+    fake_aws_key,
+    fake_email,
+    fake_gitleaks_only_token,
+    fake_home_path,
+    load_guard_module,
+    output,
+)
 
-ZERO = "0" * 40
 POLICY_TEXT = (REPO_ROOT / "tools" / "guard" / "policy.toml").read_text(encoding="utf-8")
 # Several cases below append [[secret]] entries or [exempt] rules to the policy text; that
 # works only while [exempt] is its last table.
@@ -29,30 +40,8 @@ assert POLICY_TEXT.rstrip().endswith("[exempt]"), "the policy must end with [exe
 SECRET_ENTRIES = len(tomllib.loads(POLICY_TEXT)["secret"])
 
 
-def fake_aws_key() -> str:
-    return "AKIA" + "Q7X2" * 4
-
-
-def fake_email() -> str:
-    return "jane.doe" + "@" + "corp-mail" + ".io"
-
-
-def fake_home_path() -> str:
-    return "/" + "home" + "/" + "alice" + "/projects/run.log"
-
-
 def runner_home_path() -> str:
     return "/" + "home" + "/" + "runner" + "/work/app"
-
-
-def load_guard_module() -> types.ModuleType:
-    spec = importlib.util.spec_from_file_location("repo_guard_errors_under_test", GUARD)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 @pytest.fixture
@@ -63,15 +52,6 @@ def guard() -> types.ModuleType:
 @pytest.fixture
 def scanner(guard: types.ModuleType) -> Any:
     return guard.Scanner(guard.load_policy(), ())
-
-
-def commit_unchecked(repo: Repo, files: dict[str, str | bytes], message: str = "feat: x") -> str:
-    """Commit bypassing the local hooks and return the new commit id."""
-    for rel, content in files.items():
-        repo.write(rel, content)
-        repo.git("add", "-f", "--", rel)
-    repo.git("commit", "-q", "--no-verify", "-m", message)
-    return repo.git("rev-parse", "HEAD").stdout.strip()
 
 
 def push_stdin(*lines: tuple[str, str, str]) -> str:
@@ -461,6 +441,25 @@ def test_misbehaving_gitleaks_blocks_with_exit_2(
     proc = repo.guard("text", stdin="hello\n", env=env)
     assert proc.returncode == 2, output(proc)
     assert message in proc.stderr
+
+
+@pytest.mark.parametrize("variable", ["GITLEAKS_CONFIG", "GITLEAKS_CONFIG_TOML"])
+def test_gitleaks_config_variables_do_not_reach_gitleaks(
+    repo: Repo, tmp_path: Path, variable: str
+) -> None:
+    """The stand-in fails if it sees either variable and otherwise runs the real gitleaks."""
+    gitleaks = shutil.which("gitleaks")
+    assert gitleaks is not None
+    script = (
+        '[ -z "${GITLEAKS_CONFIG+set}${GITLEAKS_CONFIG_TOML+set}" ] || exit 3\n'
+        f'exec {shlex.quote(gitleaks)} "$@"\n'
+    )
+    # The other tools stay on the path: an installed gitleaks can be a launcher script.
+    path = str(tool_dir(tmp_path, script)) + os.pathsep + repo.env["PATH"]
+    env = {**repo.env, "PATH": path, variable: "anything"}
+    proc = repo.guard("text", stdin="charge " + fake_gitleaks_only_token() + "\n", env=env)
+    assert proc.returncode == 1, output(proc)
+    assert "gitleaks: text:1: gitleaks rule" in proc.stderr
 
 
 def test_gitleaks_that_scans_nothing_leaves_names_and_text_unscannable(
