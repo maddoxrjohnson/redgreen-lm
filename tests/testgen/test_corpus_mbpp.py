@@ -1,11 +1,15 @@
 """The MBPP reader, on made-up rows in MBPP's format."""
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from redgreen_lm.testgen.corpus.mbpp import MBPP_URL, parse_mbpp
+from redgreen_lm.common.hashing import file_sha256
+from redgreen_lm.testgen.corpus import mbpp
+from redgreen_lm.testgen.corpus.download import PinnedFile
+from redgreen_lm.testgen.corpus.mbpp import MBPP, load_mbpp, parse_mbpp
 
 
 def row(**changes: Any) -> str:
@@ -32,7 +36,7 @@ def test_row_becomes_a_record() -> None:
         "dataset": "mbpp",
         "source_id": "601",
         "source_split": "train",
-        "source_url": MBPP_URL,
+        "source_url": MBPP.url,
         "license": "CC-BY-4.0",
         "description": "Write a function to double a number.",
         "code": "def double(n):\n  return n * 2\n",
@@ -205,3 +209,13 @@ def test_row_of_another_shape_is_refused(changes: dict[str, Any], message: str) 
 def test_blank_line_is_refused(text: str) -> None:
     with pytest.raises(ValueError, match=r"^MBPP line [12]: "):
         parse_mbpp(text)
+
+
+def test_load_reads_only_the_pinned_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    text = row(text="caf\u00e9").replace("\\u00e9", "\u00e9")
+    (tmp_path / "mbpp.jsonl").write_bytes(text.encode())
+    with pytest.raises(ValueError, match="is not https://raw"):
+        load_mbpp(tmp_path)
+    monkeypatch.setattr(mbpp, "MBPP", PinnedFile(MBPP.url, file_sha256(tmp_path / "mbpp.jsonl")))
+    assert load_mbpp(str(tmp_path)) == parse_mbpp(text)
+    assert load_mbpp(tmp_path).records[0].description == "caf\u00e9"
