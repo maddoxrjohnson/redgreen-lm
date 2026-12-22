@@ -117,7 +117,7 @@ long_segments = st.sampled_from(
 )
 
 
-@settings(max_examples=300, deadline=None)
+@settings(max_examples=300)
 @given(
     st.one_of(
         st.text(st.one_of(path_chars, st.sampled_from(["\u200b", "\ud800", "\u212b"])), max_size=8),
@@ -306,7 +306,7 @@ segment = st.text(alphabet="abcxyz_.-", min_size=1, max_size=4).filter(
 )
 
 
-@settings(max_examples=50, deadline=None)
+@settings(max_examples=50)
 @given(
     st.dictionaries(
         st.lists(segment, min_size=1, max_size=3).map(lambda parts: "/".join(parts)),
