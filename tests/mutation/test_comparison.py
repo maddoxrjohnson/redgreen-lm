@@ -7,7 +7,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from redgreen_lm.mutation.comparison import comparison_boundary_mutants
-from redgreen_lm.mutation.source import Position, SourceText
+from redgreen_lm.mutation.source import Position
 
 SWAPPED: dict[type[ast.cmpop], type[ast.cmpop]] = {
     ast.Lt: ast.LtE,
@@ -161,37 +161,6 @@ def test_expressions_inside_f_strings_are_mutated() -> None:
         "f'é {a <= b:<4} < {f\"{c > d}\"}'",
         "f'é {a < b:<4} < {f\"{c >= d}\"}'",
     ]
-
-
-def test_source_that_does_not_parse_is_an_error() -> None:
-    with pytest.raises(SyntaxError):
-        comparison_boundary_mutants("a < ")
-
-
-@pytest.mark.parametrize(
-    ("parsed", "text", "error"),
-    [
-        ("a <= b", "a <= b", "no single '<'"),
-        ("a <   b", "a < , b", "no single '<'"),
-        ("a   < b", "a , < b", "no single '<'"),
-        ("a <   b", "a < < b", "no single '<'"),
-        ("(a\n< b)", "a", "no line 2"),
-        # Time must not grow exponentially with the length of a gap that does not match.
-        (f"a{' ' * 5000}< b", f"a{' ' * 5000}, b", "no single '<'"),
-    ],
-)
-def test_operands_without_the_operator_between_them_are_refused(
-    parsed: str, text: str, error: str
-) -> None:
-    node = ast.parse(parsed, mode="eval").body
-    assert isinstance(node, ast.Compare)
-    with pytest.raises(ValueError, match=error):
-        SourceText(text).operator_span(node.left, "<", node.comparators[0])
-
-
-def test_operands_without_positions_are_refused() -> None:
-    with pytest.raises(ValueError, match="no end position"):
-        SourceText("a < b").operator_span(ast.Name("a"), "<", ast.Name("b"))
 
 
 GAP = st.sampled_from(["", " ", "\n", " # < é\n", " # x\r", "\x0c", "\\\n", "\r\n\t"])

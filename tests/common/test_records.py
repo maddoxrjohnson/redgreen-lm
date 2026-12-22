@@ -415,6 +415,10 @@ def test_extra_fields_are_rejected() -> None:
         ScoreRecord.model_validate_json(json.dumps(data))
     with pytest.raises(ValidationError, match="extra"):
         Usage(input_tokens=1, output_tokens=1, total=2)  # type: ignore[call-arg]
+    with pytest.raises(ValidationError, match="extra"):
+        system(notes="x")
+    with pytest.raises(ValidationError, match="extra"):
+        GenerationParams(temperature=0.0, max_output_tokens=1, top_k=1)  # type: ignore[call-arg]
 
 
 @pytest.mark.parametrize(
@@ -586,6 +590,11 @@ def test_mutant_run_samples_cover_every_status_and_verdict() -> None:
     assert {r.verdict for r in records} == set(get_args(MutantVerdict))
     for record in records:
         assert ANY_RECORD_ADAPTER.validate_json(record.model_dump_json()) == record
+
+
+def test_mutant_statuses_keep_their_stored_names() -> None:
+    statuses = {"killed", "survived", "timeout", "runtime_error", "error"}
+    assert set(get_args(MutantStatus)) == statuses
 
 
 def test_mutant_run_verdicts_are_the_mutation_verdicts() -> None:

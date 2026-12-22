@@ -189,6 +189,20 @@ def test_invalid_reports(changes: dict[str, Any], message: str) -> None:
         report(**changes)
 
 
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: InputFile(path="a", sha256=FILE_ID, size=1),  # type: ignore[call-arg]
+        lambda: row(notes="x"),
+        lambda: wilson(notes="x"),
+        lambda: report(notes="x"),
+    ],
+)
+def test_extra_fields_are_rejected(build: Any) -> None:
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        build()
+
+
 def test_baseline_must_differ_from_system() -> None:
     with pytest.raises(ValidationError, match="must differ"):
         row(baseline_system_id=TUNED.system_id)

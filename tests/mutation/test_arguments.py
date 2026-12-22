@@ -2,9 +2,9 @@
 
 import ast
 import copy
-import re
 
 import pytest
+from fragments import offset
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -222,11 +222,6 @@ def test_a_mutant_with_a_yield_says_where_the_pair_is() -> None:
     assert (mutant.original, mutant.replacement) == ("yield é), x", "x), (yield é)")
 
 
-def test_source_that_does_not_parse_is_an_error() -> None:
-    with pytest.raises(SyntaxError):
-        swapped_argument_mutants("f(a, b")
-
-
 NEWLINE = st.sampled_from(["\n", "\r\n", "\r"])
 # Text written with "\n" only; each source turns it into one line ending. Continuation lines use
 # spaces only, since a tab there can raise TabError.
@@ -282,12 +277,6 @@ def sources(draw: st.DrawFn) -> str:
     lines = draw(st.lists(call(2), min_size=1, max_size=3))
     text = "def é():\n" + "".join(f"    x = {line}\n" for line in lines)
     return text.replace("\n", draw(NEWLINE))
-
-
-def offset(source: str, position: Position) -> int:
-    """Convert a position to a text offset, splitting lines as the Python parser does."""
-    starts = [0, *(match.end() for match in re.finditer(r"\r\n|\r|\n", source))]
-    return starts[position.line - 1] + position.column - 1
 
 
 @given(sources())

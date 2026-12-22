@@ -766,6 +766,10 @@ def run_job(
             reply["exit_code"], reply["signal"] = status
             if cause is not None:
                 reply[cause] = True
+            elif oom_base is None and status[1] == signal.SIGKILL:
+                # Without the counter (cgroup v1 has no memory.events), a kill for memory looks
+                # like one at the CPU limit or by the job itself, so it must not pass for those.
+                return error_reply("unknown_kill", start)
     reply.update(
         stdout=out.text(),
         stderr=err.text(),
