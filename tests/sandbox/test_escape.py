@@ -13,10 +13,13 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from real_docker import docker
 from test_pool import job
 
 from redgreen_lm.sandbox.api import SandboxJob, SandboxLimits, SandboxResult
 from redgreen_lm.sandbox.pool import RUNNER_MB, DockerSandbox
+
+__all__ = ["docker"]  # fixtures
 
 Results = dict[str, SandboxResult]
 CANARY = "RG_ESCAPE_CANARY"
