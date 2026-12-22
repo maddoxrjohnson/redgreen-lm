@@ -39,7 +39,6 @@ EXIT_ERROR = 2
 
 GUARD_DIR = Path(__file__).resolve().parent
 POLICY_FILE = GUARD_DIR / "policy.toml"
-HOOKS_DIR = (GUARD_DIR.parent / "hooks").resolve()
 HOOK_NAMES = ("pre-commit", "pre-merge-commit", "commit-msg", "pre-push")
 # Installed files, relative to the tools directory (and to the install directory).
 INSTALL_FILES = (
@@ -286,7 +285,7 @@ def text_views(data: bytes) -> tuple[str, ...]:
 
 
 def message_views(data: bytes) -> tuple[str, ...]:
-    """Return the views of free text, an object message or an exempt binary to scan.
+    """Return the views of free text, an object message or an allowed binary to scan.
 
     Text without a NUL byte or a leading UTF-16 byte-order mark has the views of
     ``text_views``. Otherwise the views without NUL bytes and every UTF-16 and UTF-32
@@ -333,12 +332,13 @@ def decode_blob(data: bytes) -> tuple[str, ...] | None:
     The decision is made on the whole blob. Without any NUL byte the blob is text,
     with the views of ``text_views``. With a NUL byte anywhere, the blob is text only
     if it decodes as plausible UTF-32/UTF-16 (by byte-order mark or NUL pattern); it
-    then yields the wide decoding and the NUL-stripped latin-1 view, and both get every
+    then yields the wide decoding and the views without NUL bytes, and all of them get every
     content rule. Otherwise it is binary (None).
 
-    Invariant: every tracked blob has every NUL-free rendering of its bytes scanned by
-    at least the built-in secret patterns (binaries via ``nul_free_views``; allowlisted
-    binaries get every content rule and gitleaks on those views).
+    Invariant: every tracked blob is scanned without its NUL bytes by at least the built-in
+    secret patterns, in latin-1 at least. Rejected binaries get only that, via
+    ``nul_free_views``; allowed ones get every content rule and gitleaks, also on their
+    ``message_views``.
     """
     if data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
         candidates: tuple[str, ...] = ("utf-32",)
@@ -354,7 +354,8 @@ def decode_blob(data: bytes) -> tuple[str, ...] | None:
         except UnicodeDecodeError:
             continue
         if _looks_like_text(text, mostly_ascii=len(candidates) > 1):
-            return text, data.replace(b"\0", b"").decode("latin-1")
+            stripped = data.replace(b"\0", b"")
+            return text, *dict.fromkeys((stripped.decode("latin-1"), *text_views(stripped)))
     if b"\0" not in data:
         return text_views(data)
     return None
@@ -804,6 +805,7 @@ class Scanner:
         self.policy = policy
         self.terms = terms
         self.violations: list[tuple[str, str, str, int | None]] = []
+        self._recorded: set[tuple[str, str, str, int | None]] = set()
         self.items: dict[str, TextItem] = {}
         self.names: dict[str, NameItem] = {}
         self.hidden: dict[str, str] = {}
@@ -825,7 +827,8 @@ class Scanner:
         if path is not None and self._exempt(rule, path):
             return
         record = (rule, location, reason, line_number)
-        if record not in self.violations:
+        if record not in self._recorded:
+            self._recorded.add(record)
             self.violations.append(record)
 
     def redact(self, text: str) -> str:
@@ -845,15 +848,13 @@ class Scanner:
 
     def format_violations(self) -> list[str]:
         """Return the recorded violations as redacted ``rule: location: reason`` lines."""
-        lines = []
+        lines: dict[str, None] = {}
         for rule, location, reason, line_number in self.violations:
             shown = self.redact(location)
             if line_number is not None:
                 shown = f"{shown}:{line_number}"
-            line = f"{rule}: {shown}: {reason}"
-            if line not in lines:
-                lines.append(line)
-        return lines
+            lines[f"{rule}: {shown}: {reason}"] = None
+        return list(lines)
 
     def add_text(self, key: str, text: str, target: Target) -> None:
         """Queue a text for the content rules and gitleaks."""
@@ -985,6 +986,10 @@ class Scanner:
             or self._glob_any(path, policy.prose_allow_globs)
         )
 
+    def _binary_allowed(self, path: str) -> bool:
+        globs = self.policy.binary_allow_globs
+        return self._exempt("binary", path) or self._glob_any(path, globs, lower=True)
+
     def _large_allowed(self, path: str) -> bool:
         return self._glob_any(path, self.policy.large_file_allow_globs)
 
@@ -1043,12 +1048,8 @@ class Scanner:
             data = contents[entry.oid]
             views = decode_blob(data)
             target = Target(entry.path, entry.path)
-            if views is None and self._exempt("binary", entry.path):
-                views = message_views(data)
-            elif views is None and self._glob_any(
-                entry.path, policy.binary_allow_globs, lower=True
-            ):
-                views = nul_free_views(data)
+            if views is None and self._binary_allowed(entry.path):
+                views = tuple(dict.fromkeys(nul_free_views(data) + message_views(data)))
             if views is not None:
                 self.add_views(entry.oid, views, target)
             else:
@@ -1513,7 +1514,6 @@ def build_parser() -> argparse.ArgumentParser:
     message.add_argument("file")
     push = sub.add_parser("push", parents=[scan], help="check a push (reads pre-push stdin)")
     push.add_argument("remote")
-    push.add_argument("url", nargs="?")
     rng = sub.add_parser("range", parents=[scan], help="check every commit in a range")
     rng.add_argument("rev_range")
     sub.add_parser("history", parents=[scan], help="check every commit reachable from HEAD")
