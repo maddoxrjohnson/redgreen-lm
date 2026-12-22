@@ -15,6 +15,7 @@ that contain them and private terms are never printed.
 from __future__ import annotations
 
 import argparse
+import base64
 import codecs
 import fnmatch
 import hashlib
@@ -83,6 +84,37 @@ ARMOUR_BEGIN_RE = re.compile(
 ARMOUR_BODY_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}|=[A-Za-z0-9+/]{4}")
 # The armour header keys of RFC 4880, each with a short printable-ASCII value.
 ARMOUR_HEADER_RE = re.compile(r"(?:Version|Comment|MessageID|Hash|Charset): [ -~]{0,200}")
+# The SSH key types whose names are shaped like an e-mail address. Each is matched with the
+# length that starts its field, so that a longer or an embedded name does not count.
+_SECURITY_KEYS = ("sk-ssh-ed25519", "sk-ecdsa-sha2-nistp256", "sk-ecdsa-sha2-nistp384")
+_CERTIFIED_KEYS = (
+    *("ssh-rsa", "ssh-dss", "ssh-ed25519", "rsa-sha2-256", "rsa-sha2-512"),
+    *("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", *_SECURITY_KEYS),
+)
+_SSH_KEY_TYPES = tuple(
+    f"{name}@openssh.com".encode()
+    for name in (
+        *(f"{key}-cert-v01" for key in _CERTIFIED_KEYS),
+        *(*_SECURITY_KEYS, *(f"webauthn-{key}" for key in _SECURITY_KEYS[1:])),
+    )
+)
+SSH_KEY_TYPE_RE = re.compile(
+    b"|".join(re.escape(len(name).to_bytes(4, "big") + name) for name in _SSH_KEY_TYPES)
+)
+# Latin-1 text stored with two bytes for each character, as X.509 names can be.
+WIDE_TEXT_RE = re.compile(rb"(?:\0[ -~\xa0-\xff]){4,}")
+# The lines git takes for the start of the signature at the end of a tag message. An armour
+# label that git accepts there but never writes (PGP MESSAGE) is then rejected as malformed.
+TAG_SIGNATURE_RE = re.compile(
+    r"(?m)^(?=-----BEGIN (?:PGP SIGNATURE|PGP MESSAGE|SSH SIGNATURE|SIGNED MESSAGE)-----)"
+)
+# What may stand between two words of a private term: spaces, or a line break. Before the break
+# there may be a closing quote or a backslash; after it, comment or quote markers and an opening
+# quote. The possessive quantifiers and the bounds keep matching linear.
+TERM_GAP = (
+    r"""(?:[^\S\r\n]*+(?:["'\\][^\S\r\n]*+){0,2}+[\r\n]\s*+"""
+    r"""(?:(?:[#>*;]++|/[/*]++|-{2,}+)\s*+){0,4}(?:[A-Za-z]{0,2}["']\s*+)?|[^\S\r\n]++)"""
+)
 
 RULE_IDS = (
     "top-level",
@@ -486,27 +518,31 @@ class PrivateTerm:
 
     label: str
     regex: re.Pattern[str]
+    may_wrap: bool = False  # several words: searched in the whole text, not by line
 
 
 def parse_private_terms(text: str, source: str = "private terms") -> tuple[PrivateTerm, ...]:
     """Parse a private terms file: one term per line, ``re:`` prefix for a regex.
 
-    Each term is labelled with its line number only, so output never reveals it.
+    Each term is labelled with its line number only, so output never reveals it. Byte-order
+    marks are dropped, also inside the file, where joining two files can leave one.
     """
     terms = []
-    for number, raw in enumerate(text.splitlines(), 1):
+    for number, raw in enumerate(text.replace("\ufeff", "").splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         label = f"{source} line {number}"
+        words: list[str] = []
         if line.startswith("re:"):
             try:
                 regex = re.compile(line[3:], re.IGNORECASE)
             except re.error as exc:
                 raise GuardError(f"{label}: invalid regex ({exc.msg})") from exc
         else:
-            regex = re.compile(re.escape(line), re.IGNORECASE)
-        terms.append(PrivateTerm(label, regex))
+            words = line.split()
+            regex = re.compile(TERM_GAP.join(map(re.escape, words)), re.IGNORECASE)
+        terms.append(PrivateTerm(label, regex, may_wrap=len(words) > 1))
     return tuple(terms)
 
 
@@ -678,14 +714,15 @@ def name_key(name: str) -> str:
     return "0" + text_key(name)
 
 
-def armour_headers(value: str) -> list[str] | None:
-    """Return the ``Key: value`` lines of an ASCII-armoured block, or None if it is malformed.
+def parse_armour(value: str) -> tuple[list[str], bytes] | None:
+    """Return the ``Key: value`` lines and the data of an armoured block, or None if malformed.
 
     A well-formed block is a BEGIN line with a signature label, base64 lines and the
     matching END line. An OpenPGP signature may start with ``Key: value`` lines closed by
     an empty line (older clients write ``Version:`` and ``Comment:`` there). Empty lines
     after the END line are accepted: GitHub ends the signature of every commit it signs
-    with one.
+    with one. Base64 data that does not decode is malformed; only missing or surplus
+    padding at its end is tolerated, because all of the data is still read.
     """
     lines = value.rstrip("\n").split("\n")
     begin = ARMOUR_BEGIN_RE.fullmatch(lines[0])
@@ -701,15 +738,21 @@ def armour_headers(value: str) -> list[str] | None:
         return None
     if not all(ARMOUR_BODY_RE.fullmatch(line) for line in body[count:]):
         return None
-    return body[:count]
+    data = [line for line in body[count:] if line]
+    if data and data[-1].startswith("=") and len(data[-1]) == 5:  # the checksum
+        data.pop()
+    text = "".join(data).rstrip("=")
+    try:
+        return body[:count], base64.b64decode(text + "=" * (-len(text) % 4), validate=True)
+    except ValueError:
+        return None
 
 
 def header_value_ok(key: str, value: str) -> bool:
     """Return True if an allowed header's value has the expected shape.
 
     Identity headers and tag names are checked by the identity and name rules.
-    Signatures must be well-formed armour. Their base64 data is not content-scanned;
-    their ``Key: value`` lines are checked by the name rules.
+    Signatures must be well-formed armour; the name rules check their contents.
     """
     if key in ("tree", "parent", "object"):
         return OID_RE.fullmatch(value) is not None
@@ -718,7 +761,7 @@ def header_value_ok(key: str, value: str) -> bool:
     if key == "encoding":
         return ENCODING_RE.fullmatch(value) is not None
     if key in SIGNATURE_HEADERS:
-        return armour_headers(value) is not None
+        return parse_armour(value) is not None
     return True
 
 
@@ -808,6 +851,14 @@ class Scanner:
         """
         if not name:
             return
+        self.check_name_rules(label, name, kind, path)
+        item = self.names.setdefault(name_key(name), NameItem(name, kind))
+        target = Target(label, path)
+        if target not in item.targets:
+            item.targets.append(target)
+
+    def check_name_rules(self, label: str, name: str, kind: str, path: str | None = None) -> None:
+        """Apply the built-in name rules only, without queueing the name for gitleaks."""
         policy = self.policy
         for pattern in policy.secrets:
             if pattern.regex.search(name):
@@ -823,10 +874,24 @@ class Scanner:
         for term in self.terms:
             if term.regex.search(name):
                 self.report("private-term", label, f"{kind} matches {term.label}", path)
-        item = self.names.setdefault(name_key(name), NameItem(name, kind))
-        target = Target(label, path)
-        if target not in item.targets:
-            item.targets.append(target)
+
+    def check_signature(self, label: str, value: str) -> None:
+        """Check the armour headers and the decoded data of a signature with the name rules.
+
+        A signature can name its signer, for example by the e-mail address of the key. The
+        binary data does not go to gitleaks, which skips binary files.
+        """
+        armour = parse_armour(value)
+        if armour is None:
+            self.report("object-header", label, "malformed signature")
+            return
+        lines, data = armour
+        for line in lines:
+            self.check_name(label, line, "signature header")
+        data = SSH_KEY_TYPE_RE.sub(b"\0", data)
+        wide = b"\n".join(WIDE_TEXT_RE.findall(data)).replace(b"\0", b"")
+        for view in (*text_views(data), wide.decode("latin-1")):
+            self.check_name_rules(label, view, "signature data")
 
     def check_identity(self, label: str, ident: str) -> None:
         """Check a ``Name <e-mail> ...`` identity against the identity and name rules."""
@@ -847,7 +912,7 @@ class Scanner:
     ) -> None:
         """Allow only the expected object headers, each with a well-formed value.
 
-        The ``Key: value`` lines of a signature are also checked by the name rules.
+        The contents of a signature are also checked by the name rules.
         """
         for key, values in headers.items():
             shown = self.redact(key) if HEADER_NAME_RE.fullmatch(key) else "(unprintable name)"
@@ -857,8 +922,7 @@ class Scanner:
                 self.report("object-header", label, f"malformed {shown} header")
             elif key in SIGNATURE_HEADERS:
                 for value in values:
-                    for line in armour_headers(value) or ():
-                        self.check_name(label, line, "signature header")
+                    self.check_signature(label, value)
 
     def _glob_any(self, path: str, globs: Iterable[str], lower: bool = False) -> bool:
         candidate = path.lower() if lower else path
@@ -982,6 +1046,8 @@ class Scanner:
             views = text_views(body)
             self.add_views(text_key(views[0]), views, Target(f"{label} message"))
             self.check_headers(label, headers, TAG_HEADERS)
+            for block in TAG_SIGNATURE_RE.split(decode_text(body))[1:]:
+                self.check_signature(label, block)
             for name in headers.get("tag", []):
                 self.check_name(f"{label} name", name, "tag name")
             for ident in headers.get("tagger", []):
@@ -1000,6 +1066,7 @@ class Scanner:
         """Apply the built-in content rules; return (rule, line number, reason)."""
         policy = self.policy
         findings = []
+        line_terms = [term for term in self.terms if not term.may_wrap]
         for number, line in enumerate(text.split("\n"), 1):
             for pattern in policy.secrets:
                 if pattern.regex.search(line):
@@ -1015,8 +1082,15 @@ class Scanner:
             for pattern in policy.attribution:
                 if pattern.regex.search(line):
                     findings.append(("attribution", number, pattern.name))
-            for term in self.terms:
+            for term in line_terms:
                 if term.regex.search(line):
+                    findings.append(("private-term", number, f"matches {term.label}"))
+        for term in self.terms:
+            if term.may_wrap:
+                number, position = 1, 0
+                for match in term.regex.finditer(text):
+                    number += text.count("\n", position, match.start())
+                    position = match.start()
                     findings.append(("private-term", number, f"matches {term.label}"))
         return findings
 
