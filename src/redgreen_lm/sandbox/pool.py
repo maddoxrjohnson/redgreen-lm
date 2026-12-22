@@ -90,6 +90,13 @@ def container_argv(
     One memory cgroup of ``memory_mb`` plus ``RUNNER_MB``, job decoding and stdout and stderr
     buffers holds the job, the runner and the ``/sandbox`` tmpfs, so files the job writes count
     against it, and the job may use whatever part of the runner's share the runner does not.
+
+    The seccomp profile is named because a daemon's default can be ``unconfined``. Under
+    ``runc``, Docker's built-in one refuses new user namespaces, in which a job would hold every
+    capability and could mount file systems outside the quota. The name needs a Docker client of
+    25.0 or later; an older one takes it for a file name and fails to start the container. On a
+    kernel without seccomp, Docker runs the container unfiltered.
+
     Raises ValueError unless ``image_id`` is ``sha256:`` and 64 hex digits, ``name`` is
     generated and ``runtime`` is in ``RUNTIMES``.
     """
@@ -113,7 +120,8 @@ def container_argv(
         "--init=false", "--cgroupns", "private", "--runtime", runtime, "--network", "none",
         "--read-only", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID",
         "--cap-add", "CHOWN", "--cap-add", "SYS_RESOURCE",
-        "--security-opt", "no-new-privileges", "--user", "0:0", "--ipc", "none",
+        "--security-opt", "no-new-privileges", "--security-opt", "seccomp=builtin",
+        "--user", "0:0", "--ipc", "none",
         "--tmpfs", tmpfs, "--memory", f"{memory + decoding_mb}m",
         "--memory-swap", f"{memory + decoding_mb}m",
         "--pids-limit", str(limits.processes + 1), "--cpus", f"{cpus:.2f}",
@@ -222,6 +230,9 @@ class DockerSandbox:
     yet started never start, and jobs already running finish under their watchdog, their
     containers removed as usual. The ``runtime`` is ``runc``, or ``runsc`` (gVisor) when Docker
     lists it; any other runtime is refused, since it may weaken isolation or add devices.
+    ``runsc`` applies the seccomp profile only when it runs with ``--oci-seccomp``, which releases
+    before 20261130.0 leave off by default. Without it a job can make a user namespace, which
+    breaks a rule of ``Sandbox``, though gVisor's own kernel still contains the job.
     """
 
     def __init__(
