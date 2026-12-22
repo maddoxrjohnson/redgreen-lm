@@ -66,6 +66,8 @@ prose_suffixes = [
     ".asciidoc",
     ".asc",
     ".pod",
+    ".html",
+    ".htm",
     ".wiki",
     ".mediawiki",
     ".creole",
@@ -76,8 +78,7 @@ prose_suffixes = [
 prose_allow_globs = [
     ".github/PULL_REQUEST_TEMPLATE.md",
     ".github/ISSUE_TEMPLATE/**",
-    "fixtures/**",
-    "benchmarks/**",
+    "fixtures/logs/*.txt",
 ]
 
 # File names (basename, case-insensitive) that are never allowed.
@@ -86,6 +87,7 @@ forbidden_name_globs = [
     "*.key",
     "*.p12",
     "*.pfx",
+    "*.p8",
     "*.jks",
     "*.keystore",
     "id_rsa*",
@@ -93,6 +95,7 @@ forbidden_name_globs = [
     "id_ecdsa*",
     "id_ed25519*",
     "*.env",
+    "*.env.*",
     "credentials*.json",
     "service-account*.json",
     "*.tfstate",
@@ -115,7 +118,7 @@ max_file_bytes = 1048576
 # High-signal secret shapes. Matches are reported by name only, never by value.
 [[secret]]
 name = "private key block"
-pattern = '-----BEGIN[ A-Z0-9_-]*PRIVATE KEY( BLOCK)?-----'
+pattern = '-----BEGIN[ A-Z0-9_-]{0,64}PRIVATE KEY( BLOCK)?-----'
 
 [[secret]]
 name = "AWS access key id"
@@ -151,7 +154,23 @@ pattern = 'PuTTY-User-Key-File-[0-9]+:'
 
 [[secret]]
 name = "credential assignment"
-pattern = '''(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*["'](?!\$\{|<\|)[^"']{16,}["']'''
+pattern = '''(?i)(api[_-]?key|secret|token|passwd|password)["']?\s*(:=|=>|[:=])\s*["'](?!\$\{|<\|)[^"']{16,}["']'''
+
+# A quoted value after a longer name or a subscript, such as SECRET_KEY = "..." or
+# config["token"] = "...". The value has a digit and no space.
+[[secret]]
+name = "credential assignment to a longer name"
+pattern = '''(?i)(api[_-]?key|secret|token|passwd|password)([_-][a-z0-9]{1,20}){0,3}["']?\]?\s*(:=|=>|[:=])\s*[brf]?["'](?!\$\{|<\|)(?=[^\s"']*[0-9])[^\s"']{16,}["']'''
+
+# An upper-case name with a bare value, as in environment files and shell commands. The value
+# has at least 16 characters, one of them a digit, and no quote, bracket, "$", comma or semicolon.
+[[secret]]
+name = "credential in an environment variable"
+pattern = '''(^|[\s;"'`])(?=[A-Z0-9_]*(API_?KEY|SECRET|TOKEN|PASSWD|PASSWORD|PASSPHRASE|ACCESS_KEY|PRIVATE_KEY|(?<=_)PASS|(?<=_)PWD)(?![A-Z0-9]))[A-Z0-9_]+\s{0,8}[:=]\s{0,8}(?=[^\s"'`$<>(){}\[\],;]*[0-9])[^\s"'`$<>(){}\[\],;]{16,}(?=$|[\s;,)"'`])'''
+
+[[secret]]
+name = "credential in a connection URL"
+pattern = '''(?i)\b[a-z][a-z0-9+.-]{1,20}://[^\s:/@,]{0,64}:(?=[^\s/@]{0,128}[0-9])[^\s/@,$<>{}"']{8,128}@'''
 
 [personal_data]
 # The lookbehind keeps matching linear on long runs of address characters.
