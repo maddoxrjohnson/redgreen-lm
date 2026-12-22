@@ -3,13 +3,10 @@
 import json
 
 import pytest
-from real_docker import docker
 from test_pool import job
 
 from redgreen_lm.sandbox.api import SandboxJob
 from redgreen_lm.sandbox.pool import DockerSandbox
-
-__all__ = ["docker"]  # fixtures
 
 PROBE = """
 import errno, json, os, resource
