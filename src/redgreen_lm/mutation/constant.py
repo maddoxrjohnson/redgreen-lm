@@ -3,7 +3,7 @@
 import ast
 from collections.abc import Callable, Iterable
 
-from redgreen_lm.mutation.source import Mutant, SourceText
+from redgreen_lm.mutation.source import Edit, Mutant, SourceText
 
 OPERATOR_NAME = "constant"
 """``Mutant.operator`` of every mutant this module makes."""
@@ -33,7 +33,7 @@ def constant_mutants(source: str) -> tuple[Mutant, ...]:
             not; decode such files as ``utf-8-sig``.
     """
     text = SourceText(source)
-    edits: list[tuple[tuple[int, int], str]] = []
+    edits: list[Edit] = []
     skipped: set[ast.AST] = set()
     # ast.walk yields parents before children, so a skipped node can pass it on to its own.
     for node in ast.walk(ast.parse(source)):
@@ -47,12 +47,9 @@ def constant_mutants(source: str) -> tuple[Mutant, ...]:
         replacement = _replacement(node.value, source[start:end])
         if replacement is None:
             continue
-        # In "if.5:" the keyword touches the number and would run into the "1" of "1.5".
-        space = " " if source[start - 1 : start].isalnum() and replacement[0].isalnum() else ""
-        edits.append(((start, end), space + replacement))
-    return tuple(
-        text.replace(OPERATOR_NAME, span, replacement) for span, replacement in sorted(edits)
-    )
+        # In "if.5:" the keyword would run into the "1" of "1.5".
+        edits.append(((start, end), text.apart(start, replacement)))
+    return text.mutants(OPERATOR_NAME, edits)
 
 
 def _skipped_children(node: ast.AST) -> Iterable[ast.AST]:

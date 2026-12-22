@@ -2,7 +2,7 @@
 
 import ast
 
-from redgreen_lm.mutation.source import Mutant, SourceText
+from redgreen_lm.mutation.source import Edit, Mutant, SourceText
 
 OPERATOR_NAME = "arithmetic"
 """``Mutant.operator`` of every mutant this module makes."""
@@ -53,7 +53,7 @@ def arithmetic_mutants(source: str) -> tuple[Mutant, ...]:
             not; decode such files as ``utf-8-sig``.
     """
     text = SourceText(source)
-    edits: list[tuple[tuple[int, int], str]] = []
+    edits: list[Edit] = []
     collections: set[ast.AST] = set()
     # ast.walk yields parents before children. In reverse, the operands of "a" + b + c are
     # known to be strings by the time the outer operator is reached.
@@ -81,9 +81,7 @@ def arithmetic_mutants(source: str) -> tuple[Mutant, ...]:
             replacement = f"({source[first:start]}{replacement}{source[end:last]})"
             start, end = first, last
         edits.append(((start, end), replacement))
-    return tuple(
-        text.replace(OPERATOR_NAME, span, replacement) for span, replacement in sorted(edits)
-    )
+    return text.mutants(OPERATOR_NAME, edits)
 
 
 def _is_collection(node: ast.AST) -> bool:
