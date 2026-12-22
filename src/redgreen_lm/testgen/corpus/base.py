@@ -55,10 +55,7 @@ class CorpusRecord(Record):
     def _check_sources(self) -> Self:
         """Check that both files compile and that the code defines the entry point."""
         _compile("tests", self.tests)
-        functions = {
-            node.name for node in _compile("code", self.code).body if isinstance(node, FUNCTIONS)
-        }
-        if self.entry_point not in functions:
+        if self.entry_point not in function_names(_compile("code", self.code)):
             raise ValueError(f"code defines no top-level function {self.entry_point!r}")
         return self
 
@@ -68,8 +65,45 @@ class CorpusRecord(Record):
         return {CODE_PATH: self.code, TESTS_PATH: self.tests}
 
 
-FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
-"""Node types of function definitions."""
+def function_names(module: ast.Module) -> set[str]:
+    """Return the names of the functions that a module defines at its top level."""
+    return {
+        node.name
+        for node in module.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    }
+
+
+def bound_names(module: ast.Module) -> set[str]:
+    """Return the names that a module's top-level definitions, imports and assignments bind.
+
+    Names bound inside other statements, such as ``if``, are left out.
+    """
+    bound = function_names(module)
+    for node in module.body:
+        if isinstance(node, ast.ClassDef):
+            bound.add(node.name)
+        elif isinstance(node, ast.Import | ast.ImportFrom):
+            bound.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.Assign):
+            bound.update(*(names_in(target, ast.Store) for target in node.targets))
+        elif isinstance(node, ast.AnnAssign) and node.value:  # without a value it binds nothing
+            bound.update(names_in(node.target, ast.Store))
+    return bound
+
+
+def names_in(tree: ast.AST, context: type[ast.expr_context] = ast.expr_context) -> set[str]:
+    """Return the names in a syntax tree, or only those in one context, such as ``ast.Store``."""
+    return {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, context)
+    }
+
+
+def module_text(text: str) -> str:
+    """Return text as a module: no carriage returns, and one line end at the end."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").rstrip() + "\n"
 
 
 def _compile(name: str, text: str) -> ast.Module:
