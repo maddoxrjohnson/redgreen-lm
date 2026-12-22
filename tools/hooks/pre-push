@@ -2,4 +2,4 @@
 # Block a push that would publish anything breaking the repository leak policy.
 # Git passes the remote name as $1 and the refs being pushed on stdin.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
-exec python3 -I "$here/../guard/repo_guard.py" push "$1"
+exec python3 -I "$here/../guard/repo_guard.py" push -- "$1"

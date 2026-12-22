@@ -77,7 +77,7 @@ files = ["src", "tools", "tests"]
 # The test folders are not packages, and there are two conftest.py files. The test modules of the
 # folders listed here import each other.
 explicit_package_bases = true
-mypy_path = "src:tests/common:tests/guard:tests/sandbox"
+mypy_path = "src:tests/common:tests/guard:tests/mutation:tests/sandbox"
 plugins = ["pydantic.mypy"]
 
 [tool.pydantic-mypy]
