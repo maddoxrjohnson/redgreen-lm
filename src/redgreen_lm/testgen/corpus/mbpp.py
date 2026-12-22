@@ -13,7 +13,14 @@ from pydantic import BaseModel, Field
 
 from redgreen_lm.common.records import STRICT_CONFIG
 from redgreen_lm.mutation.source import quiet_compiler
-from redgreen_lm.testgen.corpus.base import FUNCTIONS, Corpus, CorpusRecord
+from redgreen_lm.testgen.corpus.base import (
+    Corpus,
+    CorpusRecord,
+    bound_names,
+    function_names,
+    module_text,
+    names_in,
+)
 from redgreen_lm.testgen.corpus.download import PinnedFile
 
 MBPP = PinnedFile(
@@ -83,7 +90,7 @@ def _record(row: _Row, names: list[str], entry_point: str) -> CorpusRecord:
     """Return a row as a record whose tests import names from the code."""
     parts = [f"from solution import {', '.join(names)}\n"]
     if row.test_setup_code:
-        parts.append(_module(row.test_setup_code))
+        parts.append(module_text(row.test_setup_code))
     # Some rows repeat an assert.
     asserts = dict.fromkeys(test.strip() for test in row.test_list + row.challenge_test_list)
     # Only the first line of an assert needs the indent; the others are inside its brackets.
@@ -95,7 +102,7 @@ def _record(row: _Row, names: list[str], entry_point: str) -> CorpusRecord:
         source_url=MBPP.url,
         license="CC-BY-4.0",
         description=row.text,
-        code=_module(row.code),
+        code=module_text(row.code),
         tests="\n".join(parts),
         entry_point=entry_point,
     )
@@ -103,41 +110,18 @@ def _record(row: _Row, names: list[str], entry_point: str) -> CorpusRecord:
 
 def _tested(row: _Row) -> tuple[list[str], str]:
     """Return the names of the code that the tests use, sorted, and the one function in them."""
-    bound: set[str] = set()
-    functions: set[str] = set()
     with quiet_compiler():
-        for node in ast.parse(row.code).body:
-            if isinstance(node, (*FUNCTIONS, ast.ClassDef)):
-                bound.add(node.name)
-                if isinstance(node, FUNCTIONS):
-                    functions.add(node.name)
-            elif isinstance(node, ast.Import | ast.ImportFrom):
-                bound.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
-            elif isinstance(node, ast.Assign):
-                bound.update(*(_names(target, ast.Store) for target in node.targets))
-        used = _names(ast.parse(row.test_setup_code))
+        code = ast.parse(row.code)
+        functions = function_names(code)
+        used = names_in(ast.parse(row.test_setup_code))
         tested: list[set[str]] = []
         for test in row.test_list + row.challenge_test_list:
             body = ast.parse(test.strip()).body
             if len(body) != 1 or not isinstance(body[0], ast.Assert):
                 raise ValueError(f"a test is not one assert: {test!r}")
-            names = _names(body[0])
+            names = names_in(body[0])
             tested.append(names & functions)
             used |= names
     if not tested or len(tested[0]) != 1 or any(names != tested[0] for names in tested):
         raise ValueError(f"the asserts do not all use the same one function: {tested}")
-    return sorted(used & bound), tested[0].pop()
-
-
-def _names(tree: ast.AST, context: type[ast.expr_context] = ast.expr_context) -> set[str]:
-    """Return the names in a syntax tree, or only those in one context, such as ``ast.Store``."""
-    return {
-        node.id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, context)
-    }
-
-
-def _module(text: str) -> str:
-    """Return text as a module: no carriage returns, and one line end at the end."""
-    return text.replace("\r\n", "\n").replace("\r", "\n").rstrip() + "\n"
+    return sorted(used & bound_names(code)), tested[0].pop()
