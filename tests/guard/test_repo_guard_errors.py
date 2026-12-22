@@ -8,10 +8,14 @@ unexpected exception) load the script as a module and call it in-process.
 from __future__ import annotations
 
 import argparse
+import codecs
 import os
+import re
 import shlex
 import shutil
 import stat
+import subprocess
+import sys
 import tomllib
 import types
 from pathlib import Path
@@ -170,6 +174,43 @@ def test_exempt_rule_skips_matching_paths_only(guard: types.ModuleType, tmp_path
     assert [v[0] for v in scanner.violations] == ["forbidden-name"]
 
 
+# A term with letters outside Latin-1.
+WIDE_TERM = "\u017c\u00f3\u0142w" + "-codename"
+
+
+@pytest.mark.parametrize(
+    ("rule", "path", "content"),
+    [
+        ("large-file", "src/big.cfg", b"x = 1\n" * 200_000),
+        ("binary", "src/data.bin", b"\0\x01\x02\n"),
+        ("symlink", "src/link", None),
+    ],
+)
+def test_exempt_rule_leaves_the_content_rules_on(
+    repo: Repo, tmp_path: Path, rule: str, path: str, content: bytes | None
+) -> None:
+    tools = repo.git_dir() / "repo-guard" / "guard"
+    (tools / "policy.toml").write_text(POLICY_TEXT + f'{rule} = ["{path}"]\n', encoding="utf-8")
+    terms = tmp_path / "terms.list"
+    terms.write_text(f"{WIDE_TERM}\n", encoding="utf-8")
+    line = f"{WIDE_TERM} {fake_email()} {fake_gitleaks_only_token()}"
+    if content is None:
+        (repo.path / "src").mkdir()
+        (repo.path / path).symlink_to(line)
+        commit_unchecked(repo, {"src/a.py": "x = 1\n"})
+        repo.git("add", "-f", "--", path)
+        repo.git("commit", "-q", "--no-verify", "-m", "feat: x")
+    else:
+        commit_unchecked(repo, {path: content + line.encode() + b"\n"})
+    command = [sys.executable, "-I", str(tools / "repo_guard.py"), "tree"]
+    proc = repo.run(command, env=terms_env(repo, terms))
+    assert proc.returncode == 1, output(proc)
+    for expected in ("private-term", "personal-data", "gitleaks"):
+        assert f"{expected}: {path}:" in proc.stderr, output(proc)
+    assert f"{rule}: " not in proc.stderr
+    assert WIDE_TERM not in output(proc)
+
+
 # ----------------------------------------------------------------- path rules
 
 
@@ -239,6 +280,45 @@ def test_identity_rules(guard: types.ModuleType) -> None:
     assert "greenheron" not in "\n".join(lines)
 
 
+@pytest.mark.parametrize(
+    ("tail", "passes"),
+    [
+        ("", True),
+        (" 1700000000 +0000", True),
+        (" 0 -0330", True),
+        (" 1700000000 +0000\n", True),
+        (" 1700000000", False),
+        (" 1700000000 +0000 more", False),
+        (" more 1700000000 +0000", False),
+        (" 1700000000 +0000\nmore", False),
+        (" " + "4" * 16 + " +0000", False),
+        ("1700000000 +0000", False),
+    ],
+)
+def test_only_a_date_may_follow_an_identity(scanner: Any, tail: str, passes: bool) -> None:
+    scanner.check_identity("author", f"Jane <{IDENTITY_EMAIL}>{tail}")
+    expected = [] if passes else ["identity: author: malformed identity"]
+    assert scanner.format_violations() == expected
+
+
+@pytest.mark.parametrize("name", ["Jane <jane@desk> ", "Jane <jane@desk>", "<Jane Doe> "])
+def test_an_identity_has_one_address(scanner: Any, name: str) -> None:
+    scanner.check_identity("author", f"{name}<{IDENTITY_EMAIL}> 1700000000 +0000")
+    assert scanner.format_violations() == ["identity: author: malformed identity"]
+
+
+@pytest.mark.parametrize("key", ["author", "committer", "tagger", "tag"])
+def test_nul_byte_in_a_header_is_rejected(scanner: Any, key: str) -> None:
+    scanner.check_headers("object", {key: ["\0".join("Jane")]}, (key,))
+    assert scanner.format_violations() == [f"object-header: object: malformed {key} header"]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-32-le"])
+def test_nul_characters_do_not_split_wide_text(guard: types.ModuleType, encoding: str) -> None:
+    data = "\0".join(WIDE_TERM).encode(encoding)
+    assert any(WIDE_TERM in view for view in guard.message_views(data))
+
+
 # ---------------------------------------------------------------- scanner basics
 
 
@@ -297,6 +377,92 @@ def test_binary_and_broken_wide_blobs(guard: types.ModuleType) -> None:
     assert guard.decode_blob(b"\xff\xfeabc") == guard.text_views(b"\xff\xfeabc")
     assert guard.nul_free_views(b"a\0b") == ("a\0b", "ab")
     assert guard.nul_free_views(b"ab") == ("ab",)
+
+
+def leaking_text() -> str:
+    """Four lines that each break one rule; the private term is not Latin-1 text."""
+    trailer = "Co-authored" + "-by: Someone"
+    return f"{trailer}\nkey {fake_aws_key()}\nowner {fake_email()}\nabout {WIDE_TERM}\n"
+
+
+def run_on_bytes(repo: Repo, how: str, data: bytes, terms: Path) -> tuple[int, str]:
+    """Check bytes as free text, a message file or the message of a commit or tag object."""
+    terms.write_text(WIDE_TERM + "\n", encoding="utf-8")
+    args = [how]
+    if how == "message":
+        args.append(str(repo.write("MSG", data)))
+    elif how in ("commit", "tag"):
+        head = commit_unchecked(repo, {"src/a.py": "x = 1\n"})
+        ident = f"Guard Tester <{IDENTITY_EMAIL}> 1700000000 +0000"
+        if how == "commit":
+            tree = repo.git("rev-parse", "HEAD^{tree}").stdout.strip()
+            head = f"tree {tree}\nparent {head}\nauthor {ident}\ncommitter {ident}\n\n"
+        else:
+            head = f"object {head}\ntype commit\ntag v1\ntagger {ident}\n\n"
+        command = ["git", "hash-object", "-t", how, "-w", "--literally", "--stdin"]
+        proc = subprocess.run(
+            command, cwd=repo.path, env=repo.env, input=head.encode() + data, capture_output=True
+        )
+        assert proc.returncode == 0, proc.stderr
+        data = push_stdin((proc.stdout.decode().strip(), "refs/tags/v1", ZERO)).encode()
+        args = ["push", "origin"]
+    guard_script = REPO_ROOT / "tools" / "guard" / "repo_guard.py"
+    proc = subprocess.run(
+        [sys.executable, "-I", str(guard_script), *args],
+        cwd=repo.path,
+        env=terms_env(repo, terms),
+        input=data,
+        capture_output=True,
+    )
+    return proc.returncode, (proc.stdout + proc.stderr).decode()
+
+
+@pytest.mark.parametrize(
+    ("how", "data"),
+    [
+        ("text", leaking_text().encode("utf-16-le")),
+        ("text", leaking_text().encode("utf-16-be")),
+        ("text", b"\xff\xfe" + leaking_text().encode("utf-16-le")),
+        ("text", b"\xfe\xff" + leaking_text().encode("utf-16-be")),
+        ("text", leaking_text().encode("utf-32")),
+        ("text", b"\0".join(bytes([byte]) for byte in leaking_text().encode())),
+        ("text", b"Title\n\n" + leaking_text().encode("utf-16")),
+        ("text", b"Title\n" + leaking_text().encode("utf-16")),
+        ("message", leaking_text().encode("utf-16")),
+        ("commit", leaking_text().encode("utf-16-le")),
+        ("tag", leaking_text().encode("utf-16-le")),
+    ],
+    ids=[
+        *("le", "be", "le-bom", "be-bom", "utf32", "nul-between", "mixed-odd", "mixed-even"),
+        *("message", "commit", "tag"),
+    ],
+)
+def test_nul_bytes_do_not_hide_text(repo: Repo, tmp_path: Path, how: str, data: bytes) -> None:
+    code, shown = run_on_bytes(repo, how, data, tmp_path / "terms.list")
+    assert code == 1, shown
+    for rule in ("attribution", "secret", "personal-data", "private-term"):
+        assert f"{rule}: " in shown, shown
+    for hidden in (WIDE_TERM, fake_aws_key(), fake_email()):
+        assert hidden not in shown
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        f"name\0{fake_aws_key()}\0end".encode("utf-16-le"),
+        f"name\0{fake_aws_key()}\0end".encode("utf-32-be"),
+        b"Title" + codecs.BOM_UTF16_LE + f"{fake_aws_key()} end".encode("utf-16-le"),
+    ],
+)
+def test_dropped_characters_do_not_join_words(guard: types.ModuleType, data: bytes) -> None:
+    word = re.compile(rf"\b{fake_aws_key()}\b")
+    assert any(word.search(view) for view in guard.message_views(data))
+
+
+def test_wide_text_without_nul_bytes_is_decoded(guard: types.ModuleType) -> None:
+    text = "\u0436\u0443\u043a"
+    assert text in guard.message_views(text.encode("utf-16"))
+    assert guard.message_views(b"caf\xe9") == guard.text_views(b"caf\xe9")
 
 
 # ------------------------------------------------------------------ git helpers
@@ -395,7 +561,30 @@ def test_doctor_reports_unreadable_private_terms(repo: Repo, tmp_path: Path) -> 
     env = terms_env(repo, tmp_path / "missing.list")
     proc = repo.guard("doctor", "--expect-private-terms", env=env)
     assert proc.returncode == 1, output(proc)
-    assert "FAIL private terms files are configured, readable and non-empty" in proc.stdout
+    assert (
+        "FAIL private terms files (guard.privateTermsFile) are set, readable and non-empty"
+        in proc.stdout
+    )
+
+
+def test_doctor_needs_the_private_terms_of_the_git_config(repo: Repo, tmp_path: Path) -> None:
+    terms = tmp_path / "terms.list"
+    terms.write_text("shared-codename\n", encoding="utf-8")
+    configured = tmp_path / "configured.list"
+    env = terms_env(repo, terms)
+
+    def doctor() -> int:
+        return repo.guard("doctor", "--expect-private-terms", env=env).returncode
+
+    assert doctor() == 1
+    repo.git("config", "guard.privateTermsFile", str(configured))
+    assert doctor() == 1
+    configured.write_text("# only a comment\n", encoding="utf-8")
+    assert doctor() == 1
+    configured.write_text("other-codename\n", encoding="utf-8")
+    assert doctor() == 0
+    terms.unlink()
+    assert doctor() == 1
 
 
 def test_doctor_outside_a_repository_fails(repo: Repo, tmp_path: Path) -> None:
