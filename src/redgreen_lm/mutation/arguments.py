@@ -3,7 +3,7 @@
 import ast
 from itertools import pairwise
 
-from redgreen_lm.mutation.source import Mutant, SourceText
+from redgreen_lm.mutation.source import Edit, Mutant, SourceText
 
 OPERATOR_NAME = "swapped_arguments"
 """``Mutant.operator`` of every mutant this module makes."""
@@ -33,7 +33,7 @@ def swapped_argument_mutants(source: str) -> tuple[Mutant, ...]:
             not; decode such files as ``utf-8-sig``.
     """
     text = SourceText(source)
-    edits: list[tuple[tuple[int, int], str]] = []
+    edits: list[Edit] = []
     for node in ast.walk(ast.parse(source)):
         if not isinstance(node, ast.Call):
             continue
@@ -47,9 +47,7 @@ def swapped_argument_mutants(source: str) -> tuple[Mutant, ...]:
             moved_second = _moved(second, source[second_start:end])
             between = source[first_end:second_start]
             edits.append(((start, end), moved_second + between + moved_first))
-    return tuple(
-        text.replace(OPERATOR_NAME, span, replacement) for span, replacement in sorted(edits)
-    )
+    return text.mutants(OPERATOR_NAME, edits)
 
 
 def _moved(argument: ast.expr, written: str) -> str:

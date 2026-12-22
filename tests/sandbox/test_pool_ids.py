@@ -1,13 +1,15 @@
 """Tests that the job and the runner of a real Docker sandbox run with separate ids."""
 
 import json
-import subprocess
 
 import pytest
+from real_docker import docker
 from test_pool import job
 
 from redgreen_lm.sandbox.api import SandboxJob
 from redgreen_lm.sandbox.pool import DockerSandbox
+
+__all__ = ["docker"]  # fixtures
 
 PROBE = """
 import errno, json, os, resource
@@ -59,11 +61,8 @@ print(json.dumps({
 """
 
 
+@pytest.mark.usefixtures("docker")
 def test_real_docker_runs_the_job_as_its_own_user_without_capabilities() -> None:
-    try:
-        subprocess.run(["docker", "info"], capture_output=True, timeout=30, check=True)
-    except (OSError, subprocess.SubprocessError):
-        pytest.skip("Docker is not available")
     probe = SandboxJob(
         image="python",
         argv=("python3", "-c", PROBE),

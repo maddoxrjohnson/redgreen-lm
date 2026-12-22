@@ -9,15 +9,17 @@ import json
 import math
 import os
 import secrets
-import subprocess
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from real_docker import docker
 from test_pool import job
 
 from redgreen_lm.sandbox.api import SandboxJob, SandboxLimits, SandboxResult
 from redgreen_lm.sandbox.pool import RUNNER_MB, DockerSandbox
+
+__all__ = ["docker"]  # fixtures
 
 Results = dict[str, SandboxResult]
 CANARY = "RG_ESCAPE_CANARY"
@@ -164,17 +166,6 @@ def reply(result: SandboxResult) -> dict[str, object]:
     assert result.stdout, result.model_dump_json()
     data: dict[str, object] = json.loads(result.stdout.splitlines()[-1])
     return data
-
-
-@pytest.fixture(scope="module")
-def docker() -> None:
-    try:
-        subprocess.run(["docker", "info"], capture_output=True, timeout=30, check=True)
-    except (OSError, subprocess.SubprocessError):
-        # Set where Docker is known to run, so the tests cannot skip quietly there.
-        if os.environ.get("REQUIRE_DOCKER") == "1":
-            pytest.fail("REQUIRE_DOCKER is set, but Docker is not available")
-        pytest.skip("Docker is not available")
 
 
 @pytest.fixture(scope="module")
