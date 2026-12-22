@@ -1,11 +1,17 @@
-"""Fixtures for the repository guard tests: throwaway git repositories in tmp_path."""
+"""Fixtures and shared helpers for the repository guard tests.
+
+Repositories are throwaway ones in tmp_path. Fake secrets, e-mail addresses and home paths
+are assembled at runtime, so no test file contains anything secret-shaped.
+"""
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import subprocess
 import sys
+import types
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -16,6 +22,24 @@ GUARD = REPO_ROOT / "tools" / "guard" / "repo_guard.py"
 HOOKS = REPO_ROOT / "tools" / "hooks"
 TEST_EMAIL = "tester" + "@" + "example.com"
 IDENTITY_EMAIL = "12345+guard-tester" + "@" + "users.noreply." + "github.com"
+ZERO = "0" * 40
+
+
+def fake_aws_key() -> str:
+    return "AKIA" + "Q7X2" * 4
+
+
+def fake_gitleaks_only_token() -> str:
+    """A payment-provider key shape covered by gitleaks' default rules, not the built-ins."""
+    return "sk" + "_live_" + "51" + "Abc123Xyz9" * 3
+
+
+def fake_email() -> str:
+    return "jane.doe" + "@" + "corp-mail" + ".io"
+
+
+def fake_home_path() -> str:
+    return "/" + "home" + "/" + "alice" + "/projects/run.log"
 
 
 def clean_env(tmp_path: Path) -> dict[str, str]:
@@ -93,6 +117,25 @@ class Repo:
 def output(proc: subprocess.CompletedProcess[str]) -> str:
     """Return the combined output of a process."""
     return proc.stdout + proc.stderr
+
+
+def commit_unchecked(repo: Repo, files: dict[str, str | bytes], message: str = "feat: x") -> str:
+    """Commit bypassing the local hooks and return the new commit id."""
+    for rel, content in files.items():
+        repo.write(rel, content)
+        repo.git("add", "-f", "--", rel)
+    repo.git("commit", "-q", "--no-verify", "-m", message)
+    return repo.git("rev-parse", "HEAD").stdout.strip()
+
+
+def load_guard_module() -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location("repo_guard_under_test", GUARD)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 @pytest.fixture(scope="session", autouse=True)
