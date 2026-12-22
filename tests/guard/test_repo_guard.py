@@ -17,6 +17,7 @@ import time
 import tomllib
 import types
 import zlib
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -609,6 +610,19 @@ def test_push_command_reads_ref_lines(repo: Repo, tmp_path: Path) -> None:
     assert repo.guard("push", "origin", stdin=delete).returncode == 0
 
 
+@pytest.mark.parametrize("remote", ["origin", "-h", "--help", "--"])
+def test_pre_push_hook_checks_a_push_to_any_remote_name(repo: Repo, remote: str) -> None:
+    commit_unchecked(repo, {"src/a.cfg": "owner " + fake_email() + "\n"})
+    head = repo.git("rev-parse", "HEAD").stdout.strip()
+    proc = repo.run([str(HOOKS / "pre-push"), remote, "url"], push_line(head))
+    assert_rejected(proc, "personal-data")
+
+
+def test_commit_msg_hook_accepts_any_file_name(repo: Repo) -> None:
+    repo.write("-h", "feat: x\n\n" + fake_email() + "\n")
+    assert_rejected(repo.run([str(HOOKS / "commit-msg"), "-h"]), "personal-data")
+
+
 def test_tag_pointing_to_blob_rejected(repo: Repo, tmp_path: Path) -> None:
     add_remote(repo, tmp_path)
     assert repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
@@ -626,6 +640,101 @@ def test_nested_tag_messages_and_taggers_checked(terms_repo: Repo, tmp_path: Pat
     assert_rejected(proc, "private-term")
     terms_repo.git("-c", "user.email=" + TEST_EMAIL, "tag", "-a", "v1", "-m", "release")
     assert_rejected(terms_repo.git("push", "origin", "refs/tags/v1", check=False), "identity")
+
+
+# ------------------------------------------------------------- terms of several words
+
+WORDS_TERM = "amber" + " otter " + "launch"
+
+
+@pytest.fixture
+def words_repo(repo: Repo, tmp_path: Path) -> Repo:
+    """A repository with a private term of three words and a regex term."""
+    terms = tmp_path / "words.list"
+    terms.write_text(f"{WORDS_TERM}\nre:zinc\\s+heron\n", encoding="utf-8")
+    repo.env["REPO_GUARD_PRIVATE_TERMS"] = str(terms)
+    return repo
+
+
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        ("about the Amber otter launch", 1),
+        ("amber  otter \t launch", 1),
+        ("amber\r\notter\r\nlaunch", 1),
+        ("x = 1\n# the amber\n#   otter launch", 2),
+        ("    // amber\n    // otter\n    // launch", 1),
+        ("/**\n * amber otter\n * launch\n */", 2),
+        ("> > amber otter\n> > launch", 1),
+        ("-- amber otter\n-- launch", 1),
+        ("; amber otter\n;launch", 1),
+        ("# amber otter\n#\n# launch", 1),
+        ('x = (\n    "the amber "\n    "otter launch"\n)', 2),
+        ("'amber otter' \\\n    f' launch'", 1),
+        ("echo amber \\\n  otter launch", 1),
+        ("zinc heron", 1),
+    ],
+)
+def test_term_of_several_words_matches_across_spacing(
+    words_repo: Repo, text: str, line: int
+) -> None:
+    proc = words_repo.guard("text", stdin=text + "\n")
+    assert proc.returncode == 1, output(proc)
+    assert f"private-term: text:{line}: matches private terms (env) line" in output(proc)
+    assert "otter" not in output(proc).lower()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The amber lamp is on.\nAn otter swims.\nThe launch is on Monday.",
+        "amber otter.\nLaunch day",
+        "amberotterlaunch",
+        "amber otter # launch",
+        "amber otter\n- launch",
+        '"amber",\n"otter",\n"launch"',
+        "zinc\nheron",
+    ],
+)
+def test_term_of_several_words_ignores_unrelated_words(words_repo: Repo, text: str) -> None:
+    proc = words_repo.guard("text", stdin=text + "\n")
+    assert proc.returncode == 0, output(proc)
+
+
+def test_wrapped_term_blocks_a_file_and_a_message(words_repo: Repo) -> None:
+    wrapped = WORDS_TERM.replace(" launch", "\n# launch")
+    proc = words_repo.add_commit({"src/a.py": f"x = 1\n# {wrapped}\n"})
+    assert_rejected(proc, "private-term: src/a.py:2")
+    words_repo.git("reset", "-q")
+    message = "feat: x\n\nPrepare the " + WORDS_TERM.replace(" otter", "\notter")
+    proc = words_repo.add_commit({"src/b.py": "x = 1\n"}, message)
+    assert_rejected(proc, "private-term: commit-message:3")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "amber" + "\n" * 300_000,
+        "amber\n" + "/" * 300_000,
+        "amber\n" + "# " * 150_000,
+        "amber" + "' " * 150_000,
+        "amber otter\n" * 30_000,
+    ],
+)
+def test_term_of_several_words_is_linear(text: str) -> None:
+    (term,) = load_guard_module().parse_private_terms(WORDS_TERM)
+    start = time.monotonic()
+    assert list(term.regex.finditer(text)) == []
+    assert time.monotonic() - start < 2.0
+
+
+def test_byte_order_marks_do_not_disable_a_term(repo: Repo, tmp_path: Path) -> None:
+    terms = tmp_path / "bom.list"
+    terms.write_text(f"\ufeff{PRIVATE_TERM}\n\ufeff{WORDS_TERM}\n", encoding="utf-8")
+    env = dict(repo.env, REPO_GUARD_PRIVATE_TERMS=str(terms))
+    proc = repo.guard("text", stdin=f"about {PRIVATE_TERM}\nand {WORDS_TERM}\n", env=env)
+    assert_rejected(proc, "private-term: text:1")
+    assert_rejected(proc, "private-term: text:2")
 
 
 # ------------------------------------------------------------------- other commands
@@ -1077,6 +1186,135 @@ def test_tag_headers_are_allowlisted(repo: Repo) -> None:
     proc = repo.run(["git", "hash-object", "-t", "tag", "-w", "--literally", "--stdin"], raw)
     oid = proc.stdout.strip()
     proc = repo.guard("push", "origin", stdin=push_line(oid, "refs/tags/v1"))
+    assert_rejected(proc, "object-header")
+
+
+# --------------------------------------------------------------- signature contents
+
+
+def armour_block(label: str, data: bytes, width: int = 64) -> str:
+    """Return ``data`` as an armoured block, the way gpg and ssh-keygen wrap it."""
+    text = base64.b64encode(data).decode()
+    lines = [text[i : i + width] for i in range(0, len(text), width)]
+    if label == "PGP SIGNATURE":
+        lines = ["", *lines, "=QUJD"]
+    return "\n".join([f"-----BEGIN {label}-----", *lines, f"-----END {label}-----"]) + "\n"
+
+
+def signer_bytes(signer: str) -> bytes:
+    """Encode a signer as UTF-8; surrogate escapes stand for any other byte."""
+    return signer.encode("utf-8", "surrogateescape")
+
+
+def pgp_block(signer: str = "") -> str:
+    """An OpenPGP signature; ``signer`` fills the subpacket gpg adds for an e-mail key id."""
+    hashed = b"\x16\x21\x04" + bytes(range(0xA0, 0xB4)) + b"\x05\x02\x65\x53\xf1\x00"
+    if signer:
+        hashed += bytes([len(signer_bytes(signer)) + 1, 28]) + signer_bytes(signer)
+    body = b"\x04\x00\x01\x08" + struct.pack(">H", len(hashed)) + hashed
+    body += b"\x00\x0a\x09\x10" + bytes(range(0xAC, 0xB4)) + b"\x12\x34\x08\x00" + b"\x9d" * 256
+    return armour_block("PGP SIGNATURE", b"\x89" + struct.pack(">H", len(body)) + body)
+
+
+def ssh_block(signer: str = "") -> str:
+    """An SSH signature by a hardware key; ``signer`` is the key id of its certificate."""
+
+    def field(data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + data
+
+    kind = b"sk-ssh-ed25519" + (b"-cert-v01" if signer else b"") + b"@" + b"openssh.com"
+    key = field(kind) + field(b"\x9d" * 32) + field(signer_bytes(signer))
+    data = b"SSHSIG\x00\x00\x00\x01" + field(key) + field(b"git") + field(b"")
+    return armour_block("SSH SIGNATURE", data + field(b"sha512") + field(b"\x9d" * 83), 70)
+
+
+def push_signed(repo: Repo, kind: str, block: str) -> subprocess.CompletedProcess[str]:
+    """Run the push check on a commit or tag that carries a signature block."""
+    assert repo.add_commit({"src/a.py": "x = 1\n"}).returncode == 0
+    if kind == "commit":
+        header = "gpgsig " + block.rstrip("\n").replace("\n", "\n ") + "\n"
+        return repo.guard("push", "origin", stdin=push_line(craft_commit(repo, header)))
+    head = repo.git("rev-parse", "HEAD").stdout.strip()
+    ident = f"Guard Tester <{IDENTITY_EMAIL}> 1700000000 +0000"
+    raw = f"object {head}\ntype commit\ntag v1\ntagger {ident}\n\nrelease\n{block}"
+    proc = repo.run(["git", "hash-object", "-t", "tag", "-w", "--stdin"], raw)
+    assert proc.returncode == 0, output(proc)
+    return repo.guard("push", "origin", stdin=push_line(proc.stdout.strip(), "refs/tags/v1"))
+
+
+@pytest.mark.parametrize(
+    ("kind", "make_block", "signer", "rule"),
+    [
+        ("commit", pgp_block, fake_email(), "personal-data"),
+        ("commit", ssh_block, fake_email(), "personal-data"),
+        ("tag", ssh_block, fake_email(), "personal-data"),
+        ("tag", lambda signer: pgp_block(signer) + ssh_block(), fake_email(), "personal-data"),
+        ("commit", ssh_block, "jane.doe" + "@" + "openssh.com", "personal-data"),
+        ("commit", ssh_block, "ssh-jane" + "@" + "openssh.com", "personal-data"),
+        ("commit", ssh_block, "x ssh-rsa-cert-v01" + "@" + "openssh.com", "personal-data"),
+        (
+            "commit",
+            ssh_block,
+            "ssh-rsa-cert-v01" + "@" + "openssh.community.io",
+            "personal-data",
+        ),
+        ("commit", pgp_block, "".join("\0" + c for c in fake_email()), "personal-data"),
+        (
+            "commit",
+            pgp_block,
+            LATIN_TERM.encode("utf-16-be").decode(errors="surrogateescape"),
+            "private-term",
+        ),
+        (
+            "commit",
+            pgp_block,
+            LATIN_TERM.encode("latin-1").decode(errors="surrogateescape"),
+            "private-term",
+        ),
+        ("commit", pgp_block, fake_aws_key(), "secret"),
+        ("commit", pgp_block, PRIVATE_TERM, "private-term"),
+        ("tag", ssh_block, LATIN_TERM, "private-term"),
+    ],
+)
+def test_signature_data_gets_the_name_rules(
+    terms_repo: Repo, kind: str, make_block: Callable[[str], str], signer: str, rule: str
+) -> None:
+    proc = push_signed(terms_repo, kind, make_block(signer))
+    assert_rejected(proc, rule)
+    assert "signature data" in output(proc)
+    assert signer.replace("\0", "") not in output(proc)
+
+
+@pytest.mark.parametrize("kind", ["commit", "tag"])
+@pytest.mark.parametrize(
+    "block",
+    [
+        pgp_block(),
+        pgp_block(IDENTITY_EMAIL),
+        ssh_block(),
+        ssh_block(IDENTITY_EMAIL),
+    ],
+)
+def test_signature_without_personal_data_passes(terms_repo: Repo, kind: str, block: str) -> None:
+    proc = push_signed(terms_repo, kind, block)
+    assert proc.returncode == 0, output(proc)
+
+
+@pytest.mark.parametrize("kind", ["commit", "tag"])
+@pytest.mark.parametrize(
+    "block",
+    [
+        f"{ARMOUR_BEGIN}\nQUJDQ\n{ARMOUR_END}\n",
+        f"{ARMOUR_BEGIN}\nQQ==\nQUJDQU\n{ARMOUR_END}\n",
+        ssh_block().replace("U1NIU0lH", "U1NI*0lH", 1),
+        ssh_block().replace(f"{ARMOUR_END}\n", ""),
+        pgp_block().replace("PGP SIGNATURE", "PGP MESSAGE"),
+        pgp_block() + "more\n",
+    ],
+)
+def test_signature_that_does_not_decode_is_rejected(repo: Repo, kind: str, block: str) -> None:
+    proc = push_signed(repo, kind, block)
+    assert proc.returncode == 1, output(proc)
     assert_rejected(proc, "object-header")
 
 
