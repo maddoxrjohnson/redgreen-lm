@@ -2,9 +2,9 @@
 
 import ast
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
-from redgreen_lm.mutation.source import Mutant, SourceText
+from redgreen_lm.mutation.source import Edit, Mutant, SourceText
 
 # Blanks and line continuations, which can stand around a semicolon between two statements.
 _BLANK = r"(?:[ \t\f]|\\(?:\r\n|\r|\n))*+"
@@ -38,40 +38,36 @@ def removal_mutants(
             not; decode such files as ``utf-8-sig``.
     """
     text = SourceText(source)
-    edits: list[tuple[int, tuple[int, int], str]] = []
+    edits: list[Edit] = []
     for node in ast.walk(ast.parse(source)):
         # Every field that holds statements is a body: "body", "orelse", "finalbody" and so on.
         for field in ast.iter_fields(node):
             match field:
                 case (_, [ast.stmt(), *_] as body):
                     edits.extend(_body_edits(text, body, removable))
-    return tuple(
-        text.replace(operator, span, replacement) for _, span, replacement in sorted(edits)
-    )
+    return text.mutants(operator, edits)
 
 
 def _body_edits(
     text: SourceText, body: list[ast.stmt], removable: Callable[[ast.stmt], bool]
-) -> list[tuple[int, tuple[int, int], str]]:
-    """Return the start, the span to replace and the replacement of each removable statement."""
+) -> Iterator[Edit]:
+    """Yield the edit that takes out each removable statement of a body."""
     source = text.text
     spans = [text.node_span(statement) for statement in body]
-    edits = []
     for index, statement in enumerate(body):
         start, end = spans[index]
         if not removable(statement) or _stays(source, statement, start):
             continue
         if len(body) == 1:
-            edits.append((start, (start, end), "pass"))
+            yield (start, end), "pass"
         elif index + 1 < len(body) and _JOIN.fullmatch(source, end, spans[index + 1][0]):
-            edits.append((start, (start, spans[index + 1][0]), ""))
+            yield (start, spans[index + 1][0]), ""
         elif index > 0 and _JOIN.fullmatch(source, spans[index - 1][1], start):
-            edits.append((start, (spans[index - 1][1], end), ""))
+            yield (spans[index - 1][1], end), ""
         else:
             tail = _TAIL.match(source, end)
             assert tail is not None  # Every part of the pattern is optional.
-            edits.append((start, (_line_start(source, start), tail.end()), ""))
-    return edits
+            yield (_line_start(source, start), tail.end()), ""
 
 
 def _stays(source: str, statement: ast.stmt, start: int) -> bool:

@@ -1,6 +1,5 @@
 """Tests for redgreen_lm.sandbox.images and the image folders it builds from."""
 
-import json
 import os
 import re
 import subprocess
@@ -10,11 +9,13 @@ from typing import Any
 from unittest import mock
 
 import pytest
-from test_runner_process import make_job
+from real_docker import docker
+from test_pool import job
 
 from redgreen_lm.sandbox import images
-from redgreen_lm.sandbox.api import SandboxResult
+from redgreen_lm.sandbox.pool import DockerSandbox
 
+__all__ = ["docker"]  # fixtures
 PYTHON = images.FOLDERS["python"]
 ID = "sha256:" + "ab" * 32
 Result = subprocess.CompletedProcess[str]
@@ -220,46 +221,28 @@ def test_dockerfile_and_lock_are_pinned() -> None:
     assert re.search(r"^pytest==9\.2\.0 ", lock, re.MULTILINE)
 
 
-DOCKER_RUN = [
-    "docker", "run", "-i", "--rm", "--network", "none", "--read-only", "--ipc", "none",
-    "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "CHOWN",
-    "--cap-add", "SYS_RESOURCE",
-    "--security-opt", "no-new-privileges", "--user", "0:0",
-    "--pull", "never",
-    "--tmpfs", "/sandbox:size=64m,nosuid,nodev,noexec,uid=0,gid=0,mode=0755",
-]  # fmt: skip
-
-
 CHECK: Any = {"capture_output": True, "text": True, "timeout": 120, "check": True}
 
 
-def run_in(image: str, argv: list[str], **fields: Any) -> dict[str, Any]:
-    job = make_job(argv, **fields)
-    data = job.model_dump_json().encode() + b"\n"
-    out = subprocess.run([*DOCKER_RUN, image], input=data, capture_output=True, timeout=120)
-    assert out.returncode == 0, out.stderr
-    reply: dict[str, Any] = json.loads(out.stdout)
-    assert SandboxResult.model_validate({**reply, "job_id": job.job_id}).answers(job)
-    return reply
-
-
+@pytest.mark.usefixtures("docker")
 def test_the_image_runs_pytest_as_the_sandbox_user() -> None:
-    try:
-        subprocess.run(["docker", "info"], capture_output=True, timeout=30, check=True)
-    except (OSError, subprocess.SubprocessError):
-        pytest.skip("Docker is not available")
     image = images.build_image("python")
     test = {"test_ok.py": "def test_ok():\n    assert True\n"}
-    reply = run_in(image, ["python3", "-m", "pytest", "-q", "-p", "no:cacheprovider"], files=test)
-    assert (reply["exit_code"], "1 passed" in reply["stdout"]) == (0, True), reply
     code = (
         "import os, sys; print(os.getuid(), os.readlink('/tmp'), os.readlink('/var/tmp'), "
         "tuple(sys.version_info[:2]), *[(s.st_uid, oct(s.st_mode & 0o7777)) for s in "
         "map(os.stat, ['/opt/redgreen', '/opt/redgreen/runner.py'])])"
     )
-    reply = run_in(image, ["python3", "-c", code])
+    with DockerSandbox() as sandbox:
+        tested, seen = sandbox.run(
+            [
+                job("python3", "-m", "pytest", "-q", "-p", "no:cacheprovider", files=test),
+                job("python3", "-c", code),
+            ]
+        )
+    assert (tested.exit_code, "1 passed" in tested.stdout) == (0, True), tested
     out = "10001 /sandbox/tmp /sandbox/var-tmp (3, 12) (0, '0o755') (0, '0o644')\n"
-    assert reply["stdout"] == out, reply
+    assert seen.stdout == out, seen
     fmt = "{{json .Config.User}} {{json .Config.Entrypoint}} {{json .Config.Cmd}}"
     config = subprocess.run(["docker", "image", "inspect", "--format", fmt, image], **CHECK)
     entry = '["/usr/local/bin/python3","-I","-S","/opt/redgreen/runner.py"]'
