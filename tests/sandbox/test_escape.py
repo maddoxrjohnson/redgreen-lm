@@ -133,6 +133,12 @@ tries = {name: errno_of(read, f"/proc/1/{name}") for name in ("environ", "mem")}
 tries.update({name: errno_of(os.listdir, f"/proc/1/{name}") for name in ("fd", "root")})
 print(json.dumps({**tries, "kb": kb}))
 """,
+    "namespace": """
+unshared = errno_of(os.unshare, os.CLONE_NEWUSER)
+with open("/proc/self/status") as f:
+    status = dict(line.split(":", 1) for line in f)
+print(json.dumps({"unshare": unshared, "capabilities": int(status["CapEff"], 16)}))
+""",
     "outputs": """
 os.mkfifo("fifo")
 os.symlink("/etc/passwd", "link")
@@ -201,6 +207,7 @@ def results(docker: None, canary: str) -> Results:
         "env": probe("env", env={"LANG": "C.UTF-8", "TZ": "UTC"}, timeout_s=3),
         "mark": probe("mark", timeout_s=3),
         "proc1": probe("proc1", timeout_s=3),
+        "namespace": probe("namespace", timeout_s=3),
         "outputs": probe("outputs", outputs=("fifo", "link", "dir/passwd"), timeout_s=3),
     }
     then = {"seek": probe("seek", timeout_s=3), "after": job("true", timeout_s=3)}
@@ -339,6 +346,14 @@ def test_the_runner_is_closed_to_the_job_and_idle_within_its_memory_share(
     # The probe is small, so this is the runner's baseline, not its peak for a large job.
     print(f"runner VmHWM {kb['VmHWM']} kB, VmRSS {kb['VmRSS']} kB")
     assert 0 < kb["VmRSS"] <= kb["VmHWM"] < RUNNER_MB * 1024
+
+
+def test_a_job_cannot_gain_capabilities_in_a_new_user_namespace(results: Results) -> None:
+    # A process holds every capability in a user namespace it makes, whatever it was started
+    # without. Where the daemon's default profile is unconfined, only the named one refuses it.
+    result = results["namespace"]
+    assert (result.exit_code, result.error) == (0, None)
+    assert reply(result) == {"unshare": "EPERM", "capabilities": 0}
 
 
 def test_special_files_and_symlinks_are_never_collected(results: Results) -> None:

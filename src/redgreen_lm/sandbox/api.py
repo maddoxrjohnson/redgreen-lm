@@ -319,7 +319,8 @@ class Sandbox(Protocol):
     - run each job with no network;
     - run each job on a read-only root, with only the workspace and temporary locations
       writable;
-    - run each job with no capabilities and no way to gain privileges (``no_new_privs``);
+    - run each job with no capabilities and no way to gain privileges (``no_new_privs``, and
+      no new user namespaces);
     - run each job as a non-root user;
     - run each job with stdin from ``/dev/null`` and no inherited file descriptors besides
       stdout and stderr;
