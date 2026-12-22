@@ -118,10 +118,10 @@ The installed copy of `tools/guard/repo_guard.py` enforces the policy in
   listed documents are allowed.
 - **Hidden paths are mostly rejected.** Only `.gitignore`, `.gitattributes` and `.gitkeep` are
   allowed at any depth, and `.github/` only at the top level.
-- **Prose files only at listed places.** Markdown, text and similar files are allowed only as
-  the listed top-level files, the listed `docs/` documents, a `README.md` in any directory,
-  the pull request and issue templates under `.github/`, and files under `fixtures/` and
-  `benchmarks/`.
+- **Prose files only at listed places.** Markdown, HTML, text and similar files are allowed
+  only as the listed top-level files, the listed `docs/` documents, a `README.md` in any
+  directory, the pull request and issue templates under `.github/`, and `.txt` files under
+  `fixtures/logs/`.
 - **No secrets.** Content is scanned with gitleaks and with the policy's own patterns for keys
   and tokens. Files named like keys, certificates or environment files are rejected.
 - **No personal data.** E-mail addresses are rejected unless they are `example.com`,
