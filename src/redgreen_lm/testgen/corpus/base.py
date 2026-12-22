@@ -101,6 +101,21 @@ def names_in(tree: ast.AST, context: type[ast.expr_context] = ast.expr_context) 
     }
 
 
+def needed_names(code: ast.Module, tests: ast.Module, entry_point: str) -> list[str]:
+    """Return the names that the tests use and only the code binds, sorted.
+
+    For tests that were written to run in the same module as the code: some of them rely on its
+    imports, constants and helpers.
+
+    Raises:
+        ValueError: if the entry point is not one of the names.
+    """
+    needed = names_in(tests) & bound_names(code) - bound_names(tests)
+    if entry_point not in needed:
+        raise ValueError(f"the tests do not use {entry_point!r} of the code")
+    return sorted(needed)
+
+
 def module_text(text: str) -> str:
     """Return text as a module: no carriage returns, and one line end at the end."""
     return text.replace("\r\n", "\n").replace("\r", "\n").rstrip() + "\n"

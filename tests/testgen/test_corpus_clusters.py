@@ -192,6 +192,7 @@ def test_relative_import_is_known_by_its_name(monkeypatch: pytest.MonkeyPatch) -
         (MERGE, MERGE.replace("    return merged", "        return merged")),
         ("def f(): return 0", "def f(): return 1"),
         ("def f(): return 'a'", "def f(): return 'b'"),
+        ("def f(a, b): return dict(a, **b)", "def f(a, b): return dict(a, b=b)"),
         # An own name that is also imported is an own name.
         ("from re import sub\ndef f(sub): return sub", "from re import sub\ndef f(a): return sub"),
     ],
@@ -223,10 +224,21 @@ def test_similarity_at_the_threshold_links(
     assert not linked(first, second)
 
 
-def test_code_that_is_nested_too_deeply_is_named() -> None:
-    deep = record(f"def f(a): return {'+'.join(['a'] * 900)}")
-    with pytest.raises(ValueError, match=f"the code of record {deep.id} is nested too deeply"):
-        cluster([record(AREA), deep])
+@pytest.mark.parametrize(
+    "code",
+    [
+        f"def f(a): return {'+'.join(['a'] * 900)}",
+        # As deep as Python allows; ``ast.unparse`` puts the last body one level deeper.
+        "def f(a):\n" + "".join(" " * n + "if a:\n" for n in range(1, 99)) + " " * 99 + "if a: a",
+        r"def f(a): return f'{a:\x7b>5}'",
+        r"def f(a): return f'{a:\ud800}'",
+    ],
+    ids=["deep", "indented", "brace", "surrogate"],
+)
+def test_code_that_cannot_be_compared_is_named(code: str) -> None:
+    bad = record(code)
+    with pytest.raises(ValueError, match=f"^cannot compare the code of record {bad.id}: "):
+        cluster([record(AREA), bad])
 
 
 @pytest.mark.filterwarnings("error")
