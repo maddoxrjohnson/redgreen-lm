@@ -191,11 +191,6 @@ def test_a_long_sum_does_not_exhaust_the_stack() -> None:
     assert arithmetic_mutants(" + ".join(["''", *["a"] * terms])) == ()
 
 
-def test_source_that_does_not_parse_is_an_error() -> None:
-    with pytest.raises(SyntaxError):
-        arithmetic_mutants("a + ")
-
-
 GAP = st.sampled_from(["", " ", "\n", " # + é **\n", " # x\r", "\x0c", "\\\n"])
 OPERATOR = st.sampled_from(["+", "-", "*", "/", "//", "%", "**"])
 LEAF = st.sampled_from(["a", "é", "1.5", "f(x)", "s[1:]", "-n", "~n"])

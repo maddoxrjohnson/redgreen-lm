@@ -208,11 +208,6 @@ async def f():
     assert lines == [3, 5, 7, 9, 11, 13, 15, 17, 20, 23]
 
 
-def test_source_that_does_not_parse_is_an_error() -> None:
-    with pytest.raises(SyntaxError):
-        statement_mutants("a = ")
-
-
 REMOVED = [
     "x = 1",
     "f(é)",

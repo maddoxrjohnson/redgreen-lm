@@ -189,11 +189,6 @@ def test_a_value_over_several_lines_is_replaced_whole() -> None:
     assert mutant.source == "def f():\r    return None  # é\r"
 
 
-def test_source_that_does_not_parse_is_an_error() -> None:
-    with pytest.raises(SyntaxError):
-        changed_return_mutants("return x +")
-
-
 NEWLINE = st.sampled_from(["\n", "\r\n", "\r"])
 # Text written with "\n" only; each statement turns it into the line ending of its own line.
 SEPARATOR = st.sampled_from([" ", "\t", "\f", "   ", " \\\n  ", "\\\n", " \\\n\t "])

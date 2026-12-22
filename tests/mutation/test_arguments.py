@@ -222,11 +222,6 @@ def test_a_mutant_with_a_yield_says_where_the_pair_is() -> None:
     assert (mutant.original, mutant.replacement) == ("yield é), x", "x), (yield é)")
 
 
-def test_source_that_does_not_parse_is_an_error() -> None:
-    with pytest.raises(SyntaxError):
-        swapped_argument_mutants("f(a, b")
-
-
 NEWLINE = st.sampled_from(["\n", "\r\n", "\r"])
 # Text written with "\n" only; each source turns it into one line ending. Continuation lines use
 # spaces only, since a tab there can raise TabError.

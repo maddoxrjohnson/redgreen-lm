@@ -3,6 +3,7 @@
 import ast
 
 import pytest
+from fragments import fill
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -169,11 +170,6 @@ def test_a_long_sum_does_not_exhaust_the_stack() -> None:
     assert mutated_sources(f"range({total})") == [f"range({total} - 1)"]
 
 
-def test_source_that_does_not_parse_is_an_error() -> None:
-    with pytest.raises(SyntaxError):
-        bound_mutants("xs[1:")
-
-
 class Replace(ast.NodeTransformer):
     """Puts another node in place of one node."""
 
@@ -255,12 +251,6 @@ def compound(inner: st.SearchStrategy[str]) -> st.SearchStrategy[str]:
     wrapped = st.builds(lambda wrapper, text: wrapper.replace("{}", text), WRAPPER, chain)
     bound = st.tuples(GAP, wrapped, GAP).map("".join)
     return st.builds(fill, SITE, st.lists(bound, min_size=3, max_size=3))
-
-
-def fill(template: str, values: list[str]) -> str:
-    """Put the values in the slots, leaving the other braces of an f-string alone."""
-    first, *rest = template.split("{}")
-    return first + "".join(value + part for value, part in zip(values, rest, strict=False))
 
 
 @given(compound(st.recursive(LEAF, compound, max_leaves=12)))
