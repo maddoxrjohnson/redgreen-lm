@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -141,12 +142,15 @@ def test_target_created_during_write_is_not_overwritten(tmp_path: Path) -> None:
     assert list(read_any_records(target)) == [generation()]
 
 
-def no_hard_links(src: object, dst: object) -> None:
-    raise OSError(errno.EPERM, "Operation not permitted")
+def no_hard_links(src: object, dst: object, code: int = errno.EPERM) -> None:
+    raise OSError(code, os.strerror(code))
 
 
-def test_filesystem_without_hard_links(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(os, "link", no_hard_links)
+@pytest.mark.parametrize("code", [errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS])
+def test_filesystem_without_hard_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    monkeypatch.setattr(os, "link", partial(no_hard_links, code=code))
     target = tmp_path / "records.jsonl"
     assert write_records(target, all_records()) == len(all_records())
     assert list(tmp_path.iterdir()) == [target]
@@ -190,6 +194,40 @@ def test_other_link_errors_propagate(tmp_path: Path, monkeypatch: pytest.MonkeyP
     with pytest.raises(PermissionError):
         write_records(tmp_path / "records.jsonl", [task()])
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_written_file_and_its_folder_are_flushed_to_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flushed = []
+    fsync = os.fsync
+
+    def recording(fd: int) -> None:
+        flushed.append((os.fstat(fd).st_ino, os.fstat(fd).st_size))
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", recording)
+    target = tmp_path / "records.jsonl"
+    write_records(target, [task()])
+    written, folder = flushed
+    assert written == (target.stat().st_ino, target.stat().st_size)
+    assert folder[0] == tmp_path.stat().st_ino
+
+
+@pytest.mark.parametrize("ending", [b"", b"\n"])
+def test_reading_closes_the_file_at_the_end_and_on_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: bytes
+) -> None:
+    target = tmp_path / "records.jsonl"
+    target.write_bytes(good_line(task()) + b"\n" + ending)  # the second line is blank
+    handle = target.open("rb")
+    monkeypatch.setattr(Path, "open", lambda self, mode: handle)
+    records = read_records(target, TaskRecord)
+    assert next(records) == task()
+    assert not handle.closed
+    with pytest.raises(RecordFileError if ending else StopIteration):
+        next(records)
+    assert handle.closed
 
 
 def write_lines(path: Path, lines: list[bytes], final_newline: bool = True) -> None:

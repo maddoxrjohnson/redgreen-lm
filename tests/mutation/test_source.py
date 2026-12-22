@@ -2,10 +2,20 @@
 
 import ast
 import re
+import warnings
 
 import pytest
 
-from redgreen_lm.mutation.source import Mutant, Position, SourceText
+from redgreen_lm.mutation.source import Mutant, Position, SourceText, quiet_compiler
+
+
+def test_quiet_compiler_hides_only_syntax_warnings() -> None:
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("always")
+        with quiet_compiler():
+            warnings.warn("hidden", SyntaxWarning, stacklevel=1)
+            warnings.warn("kept", DeprecationWarning, stacklevel=1)
+    assert [str(warning.message) for warning in shown] == ["kept"]
 
 
 @pytest.mark.parametrize(

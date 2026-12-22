@@ -1,6 +1,9 @@
-"""Helpers that build source text for the property tests of the mutation families."""
+"""Helpers that build and address source text in the property tests of the mutation families."""
 
+import re
 from collections.abc import Iterable
+
+from redgreen_lm.mutation.source import Position
 
 
 def join(*parts: str) -> str:
@@ -18,3 +21,9 @@ def fill(template: str, values: Iterable[str]) -> str:
     """
     first, *rest = template.split("{}")
     return join(first, *(part for pair in zip(values, rest, strict=False) for part in pair))
+
+
+def offset(source: str, position: Position) -> int:
+    """Convert a position to a text offset, splitting lines as the Python parser does."""
+    starts = [0, *(match.end() for match in re.finditer(r"\r\n|\r|\n", source))]
+    return starts[position.line - 1] + position.column - 1
