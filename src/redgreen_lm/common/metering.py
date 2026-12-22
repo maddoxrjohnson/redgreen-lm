@@ -153,8 +153,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "summary":
             print(ledger_summary(args.ledger), end="")
         else:
-            if args.count < 1:
-                raise ValueError("count must be positive")
             usage = Usage(input_tokens=args.input_tokens, output_tokens=args.output_tokens)
             prices = Prices()
             confirmed_batch(

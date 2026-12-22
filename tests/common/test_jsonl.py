@@ -79,6 +79,15 @@ def test_overwrite(tmp_path: Path) -> None:
     assert sorted(p.name for p in tmp_path.iterdir()) == ["records.jsonl"]
 
 
+def test_an_existing_file_is_refused_before_any_record_is_read(tmp_path: Path) -> None:
+    target = tmp_path / "records.jsonl"
+    write_records(target, [task()])
+    # Making the records can be slow or cost money, so no work may be done for nothing.
+    unread = (pytest.fail("a record was read") for _ in range(1))
+    with pytest.raises(FileExistsError, match="overwrite=True"):
+        write_records(target, unread)
+
+
 def test_duplicate_id_is_rejected(tmp_path: Path) -> None:
     target = tmp_path / "records.jsonl"
     with pytest.raises(ValueError, match="duplicate record id"):
@@ -111,8 +120,9 @@ def test_input_generator_is_closed_on_failure(tmp_path: Path) -> None:
         finally:
             closed.append(True)
 
+    source = records()  # kept, so that it is not closed by being garbage collected
     with pytest.raises(ValueError, match="duplicate record id"):
-        write_records(tmp_path / "records.jsonl", records())
+        write_records(tmp_path / "records.jsonl", source)
     assert closed == [True]
 
 
