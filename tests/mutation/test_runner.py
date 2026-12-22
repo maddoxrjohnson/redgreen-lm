@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import sys
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from redgreen_lm.common.records import OUTPUT_TAIL_CHARS, MutantRunRecord
 from redgreen_lm.mutation.engine import mutate
 from redgreen_lm.mutation.equivalence import bytecode_verdicts
 from redgreen_lm.mutation.runner import (
+    DEFAULT_ARGV,
     Target,
     _job,
     _run,
@@ -75,6 +77,24 @@ def test_status(ending: dict[str, Any], status: str) -> None:
     assert mutant_status(SandboxResult(job_id=TASK, duration_ms=1.0, **ending)) == status
 
 
+@pytest.mark.parametrize("config", ["", "[pytest]\naddopts = -x\n"])
+@pytest.mark.parametrize("test_files", [1, 2])
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [("N = 1\n", "survived"), ("N = 2\n", "killed"), ("N = {}[1]\n", "runtime_error")],
+)
+def test_default_command_tells_a_crash_from_a_failure(
+    tmp_path: Path, code: str, status: str, test_files: int, config: str
+) -> None:
+    (tmp_path / "pytest.ini").write_text(config, encoding="utf-8")
+    (tmp_path / "n.py").write_text(code, encoding="utf-8")
+    for number in range(test_files):
+        (tmp_path / f"test_{number}.py").write_text(FILES["test_n.py"], encoding="utf-8")
+    done = subprocess.run([sys.executable, *DEFAULT_ARGV[1:]], cwd=tmp_path, env=ENV, check=False)
+    ending = SandboxResult(job_id=TASK, duration_ms=1.0, exit_code=done.returncode)
+    assert mutant_status(ending) == status
+
+
 @pytest.mark.parametrize(
     ("ending", "reason", "calls"),
     [
@@ -100,7 +120,7 @@ def test_baseline_job_and_retry() -> None:
     assert baseline.passed
     assert baseline.result.exit_code == 0
     limits = SandboxLimits(timeout_s=9.0)
-    argv = ("python", "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider")
+    argv = ("python", "-m", "pytest", "-q", "--maxfail=0", "-p", "no:cacheprovider")
     job = SandboxJob(image="python", argv=argv, files=FILES, env=ENV, limits=limits)
     assert fake.calls == [[job], [job]]
     assert baseline.job == job
@@ -166,6 +186,12 @@ def test_mutant_timeout(duration_ms: float, timeout_s: float) -> None:
 def test_target_rejects(bad: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         target(**bad)
+
+
+@pytest.mark.filterwarnings("error")
+def test_target_accepts_code_the_compiler_warns_about() -> None:
+    code = "N = 1\nif N is 1:\n    pass\n"
+    assert target(files={**FILES, "n.py": code}).files["n.py"] == code
 
 
 def test_target_files_are_a_frozen_copy() -> None:
@@ -257,7 +283,7 @@ def by_exit(source: str, call: int) -> dict[str, Any]:
 
 
 def mutant_job(source: str, **limits: Any) -> SandboxJob:
-    argv = ("python", "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider")
+    argv = ("python", "-m", "pytest", "-q", "--maxfail=0", "-p", "no:cacheprovider")
     files = {**FILES, "n.py": source}
     chosen = SandboxLimits(**{"timeout_s": 8.0, **limits})
     return SandboxJob(image="python", argv=argv, files=files, env=ENV, limits=chosen)
