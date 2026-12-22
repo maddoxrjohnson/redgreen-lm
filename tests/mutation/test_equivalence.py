@@ -252,7 +252,7 @@ def test_asserts_count_even_when_python_runs_with_optimisation() -> None:
     assert run_script(script, "-O") == ["distinct"]
 
 
-@settings(max_examples=30, deadline=None)
+@settings(max_examples=30)
 @given(
     module=st.sampled_from([textwrap, inspect, warnings]),
     prefix=st.lists(st.sampled_from(["\n", "# note\n", "   \n"]), min_size=1, max_size=5),
