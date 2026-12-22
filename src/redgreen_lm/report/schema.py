@@ -96,7 +96,7 @@ class ReportRow(BaseModel):
     Attributes:
         system_id: ``SystemSpec.system_id`` of the system.
         baseline_system_id: When set, the estimate is the system minus this baseline.
-            Required for ``"paired_bootstrap"``; not allowed for ``"point"`` and ``"wilson"``.
+            Required for ``"paired_bootstrap"``; not allowed for ``"wilson"``.
         metric: Name of the metric.
         subset: Name of the task subset; ``"all"`` for every task.
         scenario: Name of the evaluation scenario, when there are several.

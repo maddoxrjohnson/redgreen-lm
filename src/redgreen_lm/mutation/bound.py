@@ -3,7 +3,7 @@
 import ast
 import re
 
-from redgreen_lm.mutation.source import Mutant, SourceText
+from redgreen_lm.mutation.source import Edit, Mutant, SourceText
 
 OPERATOR_NAME = "bound"
 """``Mutant.operator`` of every mutant this module makes."""
@@ -43,7 +43,7 @@ def bound_mutants(source: str) -> tuple[Mutant, ...]:
             not; decode such files as ``utf-8-sig``.
     """
     text = SourceText(source)
-    edits: list[tuple[tuple[int, int], str]] = []
+    edits: list[Edit] = []
     for node in ast.walk(ast.parse(source)):
         first, last, step = _bounds(node)
         signs = "-+" if _is_negative(step) else "+-"
@@ -52,9 +52,7 @@ def bound_mutants(source: str) -> tuple[Mutant, ...]:
                 continue
             start, end = text.node_span(bound)
             edits.append(((start, end), _shifted(bound, source[start:end], sign)))
-    return tuple(
-        text.replace(OPERATOR_NAME, span, replacement) for span, replacement in sorted(edits)
-    )
+    return text.mutants(OPERATOR_NAME, edits)
 
 
 def _bounds(node: ast.AST) -> tuple[ast.expr | None, ast.expr | None, ast.expr | None]:
