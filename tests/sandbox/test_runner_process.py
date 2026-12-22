@@ -1,6 +1,7 @@
 """Tests for parsing a job and starting its process in redgreen_lm.sandbox.runner."""
 
 import dataclasses
+import errno
 import json
 import os
 import resource
@@ -9,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 from fake_ids import job_user
@@ -381,6 +383,24 @@ def test_spawn_raises_for_an_unsearchable_cwd(tmp_path: Path) -> None:
             runner.spawn(parsed(make_job(["true"], cwd="closed")), tmp_path)
     finally:
         (tmp_path / "closed").chmod(0o700)
+
+
+def test_spawn_raises_when_the_runner_is_out_of_files(tmp_path: Path) -> None:
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (0, hard))
+    try:
+        with pytest.raises(OSError, match="Too many open files"):
+            runner.spawn(parsed(make_job(["true"])), tmp_path)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def test_spawn_raises_when_the_fork_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    error = OSError(errno.ENOMEM, "fork")
+    monkeypatch.setattr(subprocess, "Popen", mock.Mock(side_effect=error))
+    with pytest.raises(OSError, match="fork") as caught:
+        runner.spawn(parsed(make_job(["true"])), tmp_path)
+    assert caught.value is error
 
 
 def test_spawn_lets_the_job_die_of_a_signal(tmp_path: Path) -> None:

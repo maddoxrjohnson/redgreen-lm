@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import tomllib
 import types
 from pathlib import Path
@@ -235,6 +236,34 @@ def test_path_rules_report_the_rule_and_reason(
     assert any(line.startswith(f"{rule}: {path}: ") and reason in line for line in lines), lines
 
 
+def test_file_of_exactly_the_size_limit_passes(scanner: Any) -> None:
+    limit = scanner.policy.max_file_bytes
+    scanner.check_path("src/a.dat", "100644", limit)
+    assert scanner.violations == []
+    scanner.check_path("src/a.dat", "100644", limit + 1)
+    assert [v[0] for v in scanner.violations] == ["large-file"]
+
+
+def test_many_findings_are_reported_once_each_and_quickly(scanner: Any) -> None:
+    start = time.monotonic()
+    for _ in range(2):
+        for number in range(40_000):
+            scanner.report("secret", "src/a.py", "possible key", "src/a.py", number)
+    assert time.monotonic() - start < 5.0
+    assert len(scanner.violations) == 40_000
+
+
+def test_format_characters_are_escaped(guard: types.ModuleType) -> None:
+    text = "a\u202eb\u200bc\u2028d\n\x1b[0m"
+    assert guard.escape_control(text) == "a\\u202eb\\u200bc\\u2028d\\x0a\\x1b[0m"
+
+
+def test_longest_hidden_name_is_replaced_first(guard: types.ModuleType, scanner: Any) -> None:
+    for name in ("abc", "abc/def"):
+        scanner.hide(guard.NameItem(name, "path"))
+    assert scanner.redact("abc/def") == "<hidden path, 7 characters>"
+
+
 def test_allowlisted_large_file_and_hidden_names_pass(scanner: Any) -> None:
     scanner.check_path("uv.lock", "100644", 5_000_000)
     for path in (".github/workflows/ci.yml", "src/.gitkeep"):
@@ -367,6 +396,51 @@ def test_wide_text_is_decoded_for_scanning(guard: types.ModuleType, data: bytes)
     assert views is not None
     assert views[0] == "hello wide"
     assert views[1].endswith("hello wide")
+
+
+def test_wide_text_mixed_with_utf8_is_decoded_as_both(guard: types.ModuleType) -> None:
+    data = ("plain text " * 30).encode("utf-16-le") + WIDE_TERM.encode()
+    views = guard.decode_blob(data)
+    assert views is not None
+    assert any(WIDE_TERM in view for view in views)
+
+
+def scanned(
+    guard: types.ModuleType, monkeypatch: pytest.MonkeyPatch, path: str, data: bytes
+) -> Any:
+    """Return a scanner that has queued one file, without a repository."""
+    entry = guard.Entry(path=path, mode="100644", oid="1" * 40)
+    monkeypatch.setattr(guard, "object_sizes", lambda oids: {entry.oid: len(data)})
+    monkeypatch.setattr(guard, "read_objects", lambda oids: {entry.oid: data})
+    scanner = guard.Scanner(guard.load_policy(), guard.parse_private_terms(WIDE_TERM))
+    scanner.scan_entries([entry])
+    return scanner
+
+
+@pytest.mark.parametrize(
+    ("path", "start"),
+    [
+        ("src/a.gif", b"GIF89a\1\0\1\0\0\0\0" + "\u00e9".encode()),
+        ("src/a.py", ("plain text " * 30).encode("utf-16-le") + "\u00e9".encode()),
+    ],
+)
+def test_a_key_after_an_accented_letter_is_found_beside_nul_bytes(
+    guard: types.ModuleType, monkeypatch: pytest.MonkeyPatch, path: str, start: bytes
+) -> None:
+    data = start + fake_aws_key().encode() + b"  "
+    scanner = scanned(guard, monkeypatch, path, data)
+    found = [scanner.check_text(item.text) for item in scanner.items.values()]
+    assert any(rule == "secret" for findings in found for rule, _, _ in findings)
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le"])
+def test_images_are_checked_for_terms_outside_latin1(
+    guard: types.ModuleType, monkeypatch: pytest.MonkeyPatch, encoding: str
+) -> None:
+    data = b"\x89PNG\r\n\x1a\n\0\0\0\r" + WIDE_TERM.encode(encoding)
+    scanner = scanned(guard, monkeypatch, "src/logo.png", data)
+    found = [scanner.check_text(item.text) for item in scanner.items.values()]
+    assert any(rule == "private-term" for findings in found for rule, _, _ in findings)
 
 
 def test_binary_and_broken_wide_blobs(guard: types.ModuleType) -> None:
@@ -585,6 +659,40 @@ def test_doctor_needs_the_private_terms_of_the_git_config(repo: Repo, tmp_path: 
     assert doctor() == 0
     terms.unlink()
     assert doctor() == 1
+
+
+def test_doctor_notices_hooks_that_git_would_skip(repo: Repo, tmp_path: Path) -> None:
+    assert repo.guard("doctor").returncode == 0
+    hooks = repo.git_dir() / "repo-guard" / "hooks"
+    (hooks / "commit-msg").chmod(0o644)
+    proc = repo.guard("doctor")
+    assert proc.returncode == 1, output(proc)
+    assert [x for x in proc.stdout.splitlines() if x.startswith("FAIL")] == [
+        "FAIL hook commit-msg is executable"
+    ]
+    (hooks / "commit-msg").chmod(0o755)
+    repo.git("config", "core.hooksPath", str(tmp_path / "moved" / "hooks"))
+    proc = repo.guard("doctor")
+    assert proc.returncode == 1, output(proc)
+    assert [x for x in proc.stdout.splitlines() if x.startswith("FAIL")] == [
+        "FAIL core.hooksPath -> copy"
+    ]
+
+
+def test_doctor_notices_a_missing_gitleaks(repo: Repo, tmp_path: Path) -> None:
+    proc = repo.guard("doctor", env=dict(repo.env, PATH=str(tool_dir(tmp_path))))
+    assert proc.returncode == 1, output(proc)
+    assert "FAIL gitleaks is on PATH" in proc.stdout
+
+
+def test_emptied_terms_file_blocks_after_an_install_with_terms(repo: Repo, tmp_path: Path) -> None:
+    terms = tmp_path / "terms.list"
+    terms.write_text("shared-codename\n", encoding="utf-8")
+    assert repo.guard("install", "--private-terms", str(terms)).returncode == 0
+    assert repo.guard("text", stdin="hello\n").returncode == 0
+    terms.write_text("", encoding="utf-8")
+    proc = repo.guard("text", stdin="hello\n")
+    assert proc.returncode == 2, output(proc)
 
 
 def test_doctor_outside_a_repository_fails(repo: Repo, tmp_path: Path) -> None:
