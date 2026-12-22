@@ -198,6 +198,26 @@ def test_run_job_counts_an_end_seen_after_the_deadline_as_late(
 
 
 @pytest.mark.usefixtures("container")
+def test_run_job_reports_a_kill_it_cannot_explain_as_an_error(tmp_path: Path) -> None:
+    missing = tmp_path / "no-such-file"
+
+    def run(script: str, events: Path = missing, **limits: float) -> SandboxResult:
+        return run_in_process(
+            make_job(["sh", "-c", script], limits), tmp_path, memory_events=events
+        )
+
+    assert run("kill -KILL $$").error == "unknown_kill"
+    # With the counter, or with any other end, the reply is the job's own result.
+    counted = run("kill -KILL $$", events_file(tmp_path))
+    assert (counted.error, counted.signal, counted.oom_killed) == (None, signal.SIGKILL, False)
+    for code in (3, 137):  # 137 is also how a shell reports a killed child
+        assert (run(f"exit {code}").error, run(f"exit {code}").exit_code) == (None, code)
+    assert run("kill -TERM $$").signal == signal.SIGTERM
+    late = run("sleep 100", timeout_s=0.3)
+    assert (late.error, late.timed_out, late.signal) == (None, True, signal.SIGKILL)
+
+
+@pytest.mark.usefixtures("container")
 def test_run_job_reads_the_oom_baseline_before_the_spawn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

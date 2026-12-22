@@ -269,6 +269,12 @@ def test_a_single_string_is_rejected() -> None:
             mutate(EVERYTHING, text)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("family", FAMILIES.values(), ids=FAMILIES)
+def test_every_family_refuses_a_source_that_does_not_parse(family: Family) -> None:
+    with pytest.raises(SyntaxError):
+        family("x = (1 +")
+
+
 def test_a_source_that_does_not_parse_raises_before_any_family_runs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

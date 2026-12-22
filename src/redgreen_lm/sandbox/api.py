@@ -1,9 +1,9 @@
 """The sandbox API: what a job may ask for, what comes back, and the sandbox protocol.
 
 The sandbox runs model-generated code, so these schemas are a security boundary: a job that
-validates cannot ask for more than the policy allows. Workers have no network, a read-only
-root, no capabilities and a non-root user, and hold no secrets; each job runs as a fresh
-process group in a wiped workspace, under a hard timeout and resource limits.
+validates cannot ask for more than the policy allows. Each job runs as a non-root user without
+capabilities, with no network, a read-only root and no secrets, in a workspace that starts out
+empty but for its own files, under a hard timeout and resource limits.
 """
 
 import copy
@@ -230,11 +230,15 @@ class SandboxResult(_Validated):
         timed_out: The wall deadline passed before every process of the job had exited, and
             the whole job was then killed.
         oom_killed: The job's memory total was exceeded and processes were killed. When both
-            this and ``timed_out`` happen, only the first cause is reported.
-        error: Set when the sandbox itself failed (could not start, lost its worker); the
-            job's own failures are never errors. A hostile job may still force an error (for
-            example by starving the worker), so an error never counts as a job outcome, such
-            as a passing test or a killed mutant.
+            this and ``timed_out`` happen, only the first cause is reported. Always False where
+            the sandbox cannot read the kernel's count of such kills, as under cgroup v1. There,
+            the kill of a process other than ``argv[0]`` is not reported, and shows at most in
+            how the job itself ends.
+        error: Set when the sandbox itself failed (could not start, lost its worker), or when it
+            cannot tell why ``argv[0]`` was killed and the job did not time out; the job's own
+            failures are otherwise never errors. A hostile job may still force an error (for
+            example by starving the worker), so an error never counts as a job outcome, such as
+            a passing test or a killed mutant.
         stdout: Standard output, decoded as UTF-8 with replacement by the worker.
         stderr: Standard error, decoded the same way.
         stdout_truncated: stdout was cut at ``limits.output_bytes``.
