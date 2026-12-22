@@ -1,4 +1,4 @@
 #!/bin/sh
 # Block a commit whose message breaks the repository leak policy.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
-exec python3 -I "$here/../guard/repo_guard.py" message "$1"
+exec python3 -I "$here/../guard/repo_guard.py" message -- "$1"
