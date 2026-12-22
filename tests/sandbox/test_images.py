@@ -9,13 +9,11 @@ from typing import Any
 from unittest import mock
 
 import pytest
-from real_docker import docker
 from test_pool import job
 
 from redgreen_lm.sandbox import images
 from redgreen_lm.sandbox.pool import DockerSandbox
 
-__all__ = ["docker"]  # fixtures
 PYTHON = images.FOLDERS["python"]
 ID = "sha256:" + "ab" * 32
 Result = subprocess.CompletedProcess[str]

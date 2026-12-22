@@ -11,14 +11,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from real_docker import docker
 from test_pool import FAKE, ID, MP, Resolver, calls, clients, job, log, sandbox
 
 from redgreen_lm.sandbox import images, pool
 from redgreen_lm.sandbox.api import SandboxJob
 from redgreen_lm.sandbox.pool import DockerSandbox
 
-__all__ = ["clients", "docker", "log"]  # fixtures
+__all__ = ["clients", "log"]  # fixtures
 OTHER_ID = "sha256:" + "cd" * 32
 
 

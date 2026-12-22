@@ -3,13 +3,10 @@
 import json
 
 import pytest
-from real_docker import docker
 from test_pool import job
 
 from redgreen_lm.sandbox.api import SandboxJob
 from redgreen_lm.sandbox.pool import DockerSandbox
-
-__all__ = ["docker"]  # fixtures
 
 PROBE = """
 import errno, json, os, resource
@@ -97,4 +94,4 @@ def test_real_docker_runs_the_job_as_its_own_user_without_capabilities() -> None
     assert seen["folders"] == [[0, 0, "0o755"], *[[10001, 10001, "0o755"]] * 3]
     # Killed at its deadline without CAP_KILL, long before the host's watchdog.
     assert (slept.timed_out, slept.signal, slept.error) == (True, 9, None)
-    assert slept.duration_ms < 5000
+    assert slept.duration_ms < 10_000

@@ -3,12 +3,9 @@
 import hashlib
 
 import pytest
-from real_docker import docker
 
 from redgreen_lm.sandbox.api import MAX_FILES_BYTES, SandboxJob, SandboxLimits
 from redgreen_lm.sandbox.pool import DockerSandbox
-
-__all__ = ["docker"]  # fixtures
 
 
 @pytest.mark.usefixtures("docker")
