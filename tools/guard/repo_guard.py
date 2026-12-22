@@ -867,6 +867,11 @@ class Scanner:
         for index, view in enumerate(views[1:], 1):
             self.add_text(text_key(f"{key}:{index}:{view}"), view, target)
 
+    def add_message(self, data: bytes, target: Target) -> None:
+        """Queue every view of a message or of free text."""
+        views = message_views(data)
+        self.add_views(text_key(views[0]), views, target)
+
     def _email_allowed(self, address: str) -> bool:
         return any(allow.search(address) for allow in self.policy.email_allow)
 
@@ -874,6 +879,23 @@ class Scanner:
         """Return True if a home path, with escaping and backslashes normalised, is allowed."""
         candidate = re.sub(r"/+", "/", found.replace("\\/", "/").replace("\\", "/")) + "/"
         return any(candidate.startswith(a) for a in self.policy.home_path_allow)
+
+    def _secret_reasons(self, text: str) -> list[str]:
+        """Return a reason for each built-in secret pattern that a line or name matches."""
+        return [f"possible {p.name}" for p in self.policy.secrets if p.regex.search(text)]
+
+    def _personal_data_reasons(self, text: str) -> list[str]:
+        """Return a reason for each e-mail address and home path that is not allowed."""
+        found = []
+        if "@" in text:
+            for match in self.policy.email.finditer(text):
+                if not self._email_allowed(match.group(0)):
+                    found.append("e-mail address")
+        for regex in self.policy.home_paths:
+            for match in regex.finditer(text):
+                if not self._home_path_allowed(match.group(0)):
+                    found.append("home-directory path")
+        return found
 
     def check_name(self, label: str, name: str, kind: str, path: str | None = None) -> None:
         """Check a name with the secret, e-mail, home-path and private-term rules.
@@ -890,18 +912,10 @@ class Scanner:
 
     def check_name_rules(self, label: str, name: str, kind: str, path: str | None = None) -> None:
         """Apply the built-in name rules only, without queueing the name for gitleaks."""
-        policy = self.policy
-        for pattern in policy.secrets:
-            if pattern.regex.search(name):
-                self.report("secret", label, f"{kind}: possible {pattern.name}", path)
-        if "@" in name:
-            for match in policy.email.finditer(name):
-                if not self._email_allowed(match.group(0)):
-                    self.report("personal-data", label, f"e-mail address in {kind}", path)
-        for regex in policy.home_paths:
-            for match in regex.finditer(name):
-                if not self._home_path_allowed(match.group(0)):
-                    self.report("personal-data", label, f"home-directory path in {kind}", path)
+        for reason in self._secret_reasons(name):
+            self.report("secret", label, f"{kind}: {reason}", path)
+        for reason in self._personal_data_reasons(name):
+            self.report("personal-data", label, f"{reason} in {kind}", path)
         for term in self.terms:
             if term.regex.search(name):
                 self.report("private-term", label, f"{kind} matches {term.label}", path)
@@ -1045,9 +1059,8 @@ class Scanner:
     def check_secrets_only(self, path: str, text: str) -> None:
         """Apply only the built-in secret patterns (used for rejected binaries)."""
         for number, line in enumerate(text.split("\n"), 1):
-            for pattern in self.policy.secrets:
-                if pattern.regex.search(line):
-                    self.report("secret", path, f"possible {pattern.name}", path, number)
+            for reason in self._secret_reasons(line):
+                self.report("secret", path, reason, path, number)
 
     def scan_commits(self, commits: Iterable[str]) -> None:
         """Check every file change, the message and the identities of each commit."""
@@ -1075,8 +1088,7 @@ class Scanner:
         for commit, raw in read_objects(commit_list).items():
             headers, body = parse_object(raw)
             label = f"commit {commit[:12]}"
-            views = message_views(body)
-            self.add_views(text_key(views[0]), views, Target(f"{label} message"))
+            self.add_message(body, Target(f"{label} message"))
             self.check_headers(label, headers, COMMIT_HEADERS)
             for role in ("author", "committer"):
                 idents = headers.get(role) or [""]
@@ -1091,8 +1103,7 @@ class Scanner:
                 break
             headers, body = parse_object(read_objects([oid])[oid])
             label = f"tag {oid[:12]}"
-            views = message_views(body)
-            self.add_views(text_key(views[0]), views, Target(f"{label} message"))
+            self.add_message(body, Target(f"{label} message"))
             self.check_headers(label, headers, TAG_HEADERS)
             for block in TAG_SIGNATURE_RE.split(decode_text(body))[1:]:
                 self.check_signature(label, block)
@@ -1112,22 +1123,14 @@ class Scanner:
 
     def check_text(self, text: str) -> list[tuple[str, int, str]]:
         """Apply the built-in content rules; return (rule, line number, reason)."""
-        policy = self.policy
         findings = []
         line_terms = [term for term in self.terms if not term.may_wrap]
         for number, line in enumerate(text.split("\n"), 1):
-            for pattern in policy.secrets:
-                if pattern.regex.search(line):
-                    findings.append(("secret", number, f"possible {pattern.name}"))
-            if "@" in line:
-                for match in policy.email.finditer(line):
-                    if not self._email_allowed(match.group(0)):
-                        findings.append(("personal-data", number, "e-mail address"))
-            for regex in policy.home_paths:
-                for match in regex.finditer(line):
-                    if not self._home_path_allowed(match.group(0)):
-                        findings.append(("personal-data", number, "home-directory path"))
-            for pattern in policy.attribution:
+            findings += [("secret", number, reason) for reason in self._secret_reasons(line)]
+            findings += [
+                ("personal-data", number, reason) for reason in self._personal_data_reasons(line)
+            ]
+            for pattern in self.policy.attribution:
                 if pattern.regex.search(line):
                     findings.append(("attribution", number, pattern.name))
             for term in line_terms:
@@ -1272,13 +1275,9 @@ def cmd_message(args: argparse.Namespace) -> int:
         raw = Path(args.file).read_bytes()
     except OSError as exc:
         raise GuardError(f"cannot read commit message file: {exc}") from exc
-    views = message_views(raw)
-
-    def collect(scanner: Scanner) -> None:
-        scanner.add_views(text_key(views[0]), views, Target("commit-message"))
-
-    code = run_scan(args, collect)
-    if code == EXIT_VIOLATIONS and SCISSORS_LINE in views[0].split("\n"):
+    code = run_scan(args, lambda s: s.add_message(raw, Target("commit-message")))
+    # The first view is the message as text, which is also the first one that was scanned.
+    if code == EXIT_VIOLATIONS and SCISSORS_LINE in text_views(raw)[0].split("\n"):
         print(
             "repo-guard: hint: the diff that git commit -v shows below the scissors line "
             "is checked as message text",
@@ -1356,12 +1355,7 @@ def cmd_tree(args: argparse.Namespace) -> int:
 
 def cmd_text(args: argparse.Namespace) -> int:
     """Check free text from stdin (titles, bodies, branch names, release notes)."""
-
-    def collect(scanner: Scanner) -> None:
-        views = message_views(sys.stdin.buffer.read())
-        scanner.add_views(text_key(views[0]), views, Target(args.label))
-
-    return run_scan(args, collect)
+    return run_scan(args, lambda s: s.add_message(sys.stdin.buffer.read(), Target(args.label)))
 
 
 def install_dir() -> Path:
