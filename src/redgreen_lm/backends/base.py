@@ -160,8 +160,9 @@ class StubBackend:
     """A deterministic test double: canned responses by input id, no network or clock.
 
     Tokens are whitespace-separated words. An output longer than ``max_output_tokens`` is cut
-    to that many words, joined by single spaces, and finishes with ``"length"``. The response
-    schema is ignored: the canned text is returned whether or not it follows it.
+    to that many words, joined by single spaces, and finishes with ``"length"``. Of the system,
+    only the backend's name is checked: any model, revision, adapter and seed is accepted, and the
+    canned text is returned whether or not it follows the response schema.
     """
 
     def __init__(self, responses: Mapping[str, str], default: str | None = None) -> None:

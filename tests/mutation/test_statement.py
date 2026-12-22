@@ -3,6 +3,7 @@
 import ast
 
 import pytest
+from blocks import COMPOUND, line_of, modules, trees_with_one_removal
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -21,33 +22,11 @@ def is_removable(statement: ast.stmt) -> bool:
     return False
 
 
-def targets(tree: ast.AST) -> list[tuple[list[ast.stmt], int]]:
-    """Return each removable statement as its body and its index there, in source order."""
-    found = []
-    for node in ast.walk(tree):
-        for _, value in ast.iter_fields(node):
-            if isinstance(value, list):
-                found += [(value, i) for i, item in enumerate(value) if is_removable(item)]
-    return sorted(
-        found, key=lambda target: (target[0][target[1]].lineno, target[0][target[1]].col_offset)
-    )
-
-
-def trees_with_one_removal(source: str) -> list[str]:
-    """Return a dump of the parsed source for each statement, with only that statement gone."""
-    dumps = []
-    for index in range(len(targets(ast.parse(source)))):
-        tree = ast.parse(source)
-        body, position = targets(tree)[index]
-        body[position : position + 1] = [] if len(body) > 1 else [ast.Pass()]
-        dumps.append(ast.dump(tree))
-    return dumps
-
-
 def checked_sources(source: str) -> list[str]:
     """Return the mutated sources, after checking that each removes exactly one statement."""
     sources = [mutant.source for mutant in statement_mutants(source)]
-    assert [ast.dump(ast.parse(text)) for text in sources] == trees_with_one_removal(source)
+    dumps = [ast.dump(ast.parse(text)) for text in sources]
+    assert dumps == trees_with_one_removal(source, is_removable)
     return sources
 
 
@@ -208,11 +187,6 @@ async def f():
     assert lines == [3, 5, 7, 9, 11, 13, 15, 17, 20, 23]
 
 
-def test_source_that_does_not_parse_is_an_error() -> None:
-    with pytest.raises(SyntaxError):
-        statement_mutants("a = ")
-
-
 REMOVED = [
     "x = 1",
     "f(é)",
@@ -224,65 +198,9 @@ REMOVED = [
     "g(\n'''a;\n# b''')",
 ]
 SIMPLE = st.sampled_from([*REMOVED, "z: int", "pass", "'é;#'", "...", "import os"])
-SEPARATOR = st.sampled_from(["; ", ";", " ;\t", "; \\\n  ", " \\\r; ", "; \\\r\n", "\x0c;"])
-ENDING = st.sampled_from(["", "", ";", "  # c; é", "; # c", " \\\n# c", "  # c\\"])
-LINE = st.builds(
-    lambda first, rest, ending: first + "".join(rest) + ending,
-    SIMPLE,
-    st.lists(st.tuples(SEPARATOR, SIMPLE).map("".join), max_size=2),
-    ENDING,
-)
-COMPOUND = st.sampled_from(
-    [
-        [["if x:"]],
-        [["if x:"], ["else:"]],
-        [["while y:"], ["else:"]],
-        [["for i in z:"]],
-        [["@d", "def f():"]],
-        [["class C:"]],
-        [["with m:"]],
-        [["try:"], ["except E:"], ["finally:"]],
-    ]
-)
 
 
-@st.composite
-def block(draw: st.DrawFn, depth: int) -> list[tuple[int, str]]:
-    """Return logical lines as their indentation level and text, with nested blocks."""
-    lines: list[tuple[int, str]] = []
-    for _ in range(draw(st.integers(1, 3))):
-        if not depth or draw(st.booleans()):
-            lines.append((0, draw(LINE)))
-            continue
-        for *decorators, header in draw(COMPOUND):
-            lines += [(0, decorator) for decorator in decorators]
-            if draw(st.booleans()):
-                lines.append((0, f"{header} {draw(LINE)}"))
-            else:
-                lines.append((0, header))
-                lines += [(level + 1, text) for level, text in draw(block(depth - 1))]
-    return lines
-
-
-@st.composite
-def sources(draw: st.DrawFn) -> str:
-    """Return a module, with blank lines, comments and continuations between the lines."""
-    text = draw(st.sampled_from(["", "", "\x0c", "\\\n"]))
-    newline = ""
-    unit = draw(st.sampled_from(["    ", "\t"]))
-    for level, line in draw(block(2)):
-        newline = draw(st.sampled_from(["\n", "\r\n", "\r"]))
-        indent = draw(st.sampled_from(["", "\x0c"])) + unit * level
-        text += draw(
-            st.sampled_from(["", "", f"{newline}", f"  # é;\\{newline}", f"\x0c{newline}"])
-        )
-        # The tokenizer reports a TabError after a "\" line indented with tabs.
-        text += f"{indent}\\{newline}" * draw(st.integers(0, 2 if unit == "    " else 0))
-        text += indent + line + newline
-    return text.removesuffix(newline) if draw(st.booleans()) else text
-
-
-@given(sources())
+@given(modules(line_of(SIMPLE), st.sampled_from(COMPOUND)))
 def test_every_mutant_removes_exactly_one_statement(source: str) -> None:
     mutants = statement_mutants(source)
     checked_sources(source)

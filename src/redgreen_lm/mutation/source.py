@@ -14,7 +14,8 @@ type Span = tuple[int, int]
 type Edit = tuple[Span, str]
 """A stretch of source text and what to put in its place."""
 
-_NEWLINE = re.compile(r"\r\n|\r|\n")
+PYTHON_NEWLINE = re.compile(r"\r\n|\r|\n")
+"""A line ending, as Python counts source lines."""
 
 # What can sit between two operands besides the operator: whitespace, line continuations,
 # parentheses and comments. Possessive quantifiers keep a failed match linear.
@@ -80,7 +81,7 @@ class SourceText:
     def __init__(self, text: str) -> None:
         """Index the lines of ``text``."""
         self.text = text
-        self._line_starts = [0, *(match.end() for match in _NEWLINE.finditer(text))]
+        self._line_starts = [0, *(match.end() for match in PYTHON_NEWLINE.finditer(text))]
 
     def node_span(self, node: ast.expr | ast.stmt | ast.pattern) -> Span:
         """Return the start and end offsets of a node, without any parentheses around it.
