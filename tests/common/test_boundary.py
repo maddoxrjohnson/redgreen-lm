@@ -44,8 +44,8 @@ def package_of(path: Path) -> str:
 
 
 def redgreen_imports(package: str) -> dict[str, set[str]]:
-    """Map each file of a package to the redgreen_lm modules it imports."""
-    return {
+    """Map each file of a package to the redgreen_lm modules it imports; it must have files."""
+    files = {
         str(path.relative_to(PACKAGE_ROOT)): {
             name
             for name in imported_modules(path.read_text(encoding="utf-8"), package_of(path))
@@ -53,6 +53,8 @@ def redgreen_imports(package: str) -> dict[str, set[str]]:
         }
         for path in sorted((PACKAGE_ROOT / package).rglob("*.py"))
     }
+    assert files, f"src/redgreen_lm/{package} has no Python files"
+    return files
 
 
 def within(name: str, package: str) -> bool:
@@ -60,9 +62,7 @@ def within(name: str, package: str) -> bool:
 
 
 def test_common_imports_only_itself() -> None:
-    files = redgreen_imports("common")
-    assert files, "src/redgreen_lm/common has no Python files"
-    for path, names in files.items():
+    for path, names in redgreen_imports("common").items():
         # "from redgreen_lm import common" names redgreen_lm itself as well as the submodule.
         outside = {n for n in names if not within(n, "common") and n != "redgreen_lm"}
         assert not outside, f"{path} imports {sorted(outside)}"
@@ -70,8 +70,6 @@ def test_common_imports_only_itself() -> None:
 
 @pytest.mark.parametrize("package", SHARED)
 def test_shared_packages_never_import_track_packages(package: str) -> None:
-    if not (PACKAGE_ROOT / package).is_dir():
-        pytest.skip(f"redgreen_lm.{package} does not exist yet")
     for path, names in redgreen_imports(package).items():
         track_imports = {n for n in names for track in TRACK_PACKAGES if within(n, track)}
         assert not track_imports, f"{path} imports {sorted(track_imports)}"
@@ -79,8 +77,6 @@ def test_shared_packages_never_import_track_packages(package: str) -> None:
 
 @pytest.mark.parametrize("package", [p for p in SHARED if p != "common"])
 def test_shared_packages_import_only_common(package: str) -> None:
-    if not (PACKAGE_ROOT / package).is_dir():
-        pytest.skip(f"redgreen_lm.{package} does not exist yet")
     for path, names in redgreen_imports(package).items():
         allowed = ("common", package)
         outside = {
