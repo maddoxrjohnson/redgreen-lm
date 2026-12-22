@@ -1,20 +1,24 @@
-"""Targets of mutation testing, the baseline run of their tests, and mutant statuses.
+"""Run a target's tests against each of its mutants, one sandbox job per distinct mutant.
 
-A target is code, its tests and the file of it to mutate. Its baseline runs the tests on the
-unmutated code in the sandbox, retrying a sandbox error once: a target whose own tests do not
-pass cannot judge any mutant, and a passing baseline's duration sets each mutant's timeout.
-``mutant_status`` maps the result of a run to the status it gives a mutant.
+A target is code, its tests and the file of it to mutate. ``run_baseline`` runs the tests on the
+unmutated code: a target whose own tests do not pass cannot judge any mutant, and a passing
+baseline's duration sets each mutant's timeout. ``run_mutants`` then runs them on each mutant
+that ``bytecode_verdicts`` finds distinct, and gives one ``MutantRunRecord`` per mutant.
+``mutant_status`` maps the result of a run to the status it gives a mutant. Every job that ends
+in a sandbox error is retried once.
 """
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal
 
 from redgreen_lm.common.hashing import is_content_id
-from redgreen_lm.common.records import MutantStatus
-from redgreen_lm.mutation.source import quiet_compiler
+from redgreen_lm.common.records import OUTPUT_TAIL_CHARS, MutantRunRecord, MutantStatus
+from redgreen_lm.mutation.engine import mutate
+from redgreen_lm.mutation.equivalence import Verdict, bytecode_verdicts
+from redgreen_lm.mutation.source import Mutant, quiet_compiler
 from redgreen_lm.sandbox.api import (
     TIMEOUT_S_CEILING,
     Sandbox,
@@ -164,6 +168,84 @@ def run_baseline(sandbox: Sandbox, target: Target, limits: SandboxLimits | None 
     return Baseline(job, _run(sandbox, [job])[0])
 
 
+def run_mutants(
+    sandbox: Sandbox,
+    target: Target,
+    baseline: Baseline,
+    *,
+    operators: Iterable[str] | None = None,
+    batch: int = 1,
+) -> Generator[MutantRunRecord]:
+    """Return one record per mutant of the target file, in ``mutate`` order, produced as it runs.
+
+    Only ``distinct`` mutants run; the others get a record without a job. Up to ``batch`` jobs
+    go to the sandbox in each call, so a sandbox with several workers can run them at once;
+    each batch's records come out before the next batch is submitted, so closing the iterator
+    early submits no more jobs. The jobs of a batch that end in a sandbox error are retried
+    once, together.
+
+    Args:
+        sandbox: The sandbox to run in.
+        target: The code and its tests.
+        baseline: ``run_baseline`` of this target; it must have passed. Mutants inherit its
+            limits, as ``run_baseline`` describes.
+        operators: Mutation operator families, as for ``mutate``; None means every family.
+        batch: Most jobs per ``sandbox.run`` call.
+
+    Raises:
+        TypeError: here, if ``operators`` is a single string or holds anything but strings.
+        ValueError: here, if ``batch`` is below 1, the baseline did not pass or is not of this
+            target, or ``operators`` names an unknown family; while iterating, if a mutant's
+            files do not fit the limits or the sandbox cannot run a job.
+        RuntimeError: while iterating, if the sandbox breaks its protocol, as for
+            ``run_baseline``.
+    """
+    if batch < 1:
+        raise ValueError(f"batch must be at least 1, not {batch}")
+    if not baseline.passed:
+        raise ValueError(f"the baseline did not pass: {baseline.reason}")
+    source = target.files[target.path]
+    if baseline.job.job_id != _job(target, source, baseline.job.limits).job_id:
+        raise ValueError("the baseline is not of this target")
+    mutants = mutate(source, operators)
+    verdicts = bytecode_verdicts(source, mutants)
+    limits = baseline.job.limits.model_copy(update={"timeout_s": baseline.mutant_timeout_s})
+    return _records(sandbox, target, zip(mutants, verdicts, strict=True), limits, batch)
+
+
+def _records(
+    sandbox: Sandbox,
+    target: Target,
+    mutants: Iterable[tuple[Mutant, Verdict]],
+    limits: SandboxLimits,
+    batch: int,
+) -> Generator[MutantRunRecord]:
+    """Yield the records of ``run_mutants``, running each batch as it fills."""
+    queued: list[tuple[Mutant, Verdict]] = []
+    jobs: list[SandboxJob] = []
+    for mutant, verdict in mutants:
+        queued.append((mutant, verdict))
+        if verdict is Verdict.DISTINCT:
+            jobs.append(_job(target, mutant.source, limits))
+        if len(jobs) == batch:
+            yield from _flush(sandbox, target, queued, jobs)
+            queued, jobs = [], []
+    yield from _flush(sandbox, target, queued, jobs)
+
+
+def _flush(
+    sandbox: Sandbox,
+    target: Target,
+    queued: Sequence[tuple[Mutant, Verdict]],
+    jobs: Sequence[SandboxJob],
+) -> Iterator[MutantRunRecord]:
+    """Run the jobs of the distinct mutants, if any, and yield a record per mutant, in order."""
+    results = iter(_run(sandbox, jobs) if jobs else [])
+    for mutant, verdict in queued:
+        result = next(results) if verdict is Verdict.DISTINCT else None
+        yield _record(target, mutant, verdict, result)
+
+
 def _job(target: Target, source: str, limits: SandboxLimits) -> SandboxJob:
     """Return the job that runs the target's tests with ``source`` as the target file.
 
@@ -199,3 +281,26 @@ def _checked(jobs: Sequence[SandboxJob], results: Sequence[SandboxResult]) -> li
         if not result.answers(job):
             raise RuntimeError(f"result {result.job_id} does not answer job {job.job_id}")
     return list(results)
+
+
+def _record(
+    target: Target, mutant: Mutant, verdict: Verdict, result: SandboxResult | None
+) -> MutantRunRecord:
+    """Return the record of a mutant, with the run fields set when it ran."""
+    return MutantRunRecord(
+        task_id=target.task_id,
+        input_id=target.input_id,
+        path=target.path,
+        operator=mutant.operator,
+        start_line=mutant.start.line,
+        start_column=mutant.start.column,
+        end_line=mutant.end.line,
+        end_column=mutant.end.column,
+        original=mutant.original,
+        replacement=mutant.replacement,
+        verdict=verdict.value,
+        status=mutant_status(result) if result else None,
+        duration_ms=result.duration_ms if result else None,
+        output_tail=(result.stdout + result.stderr)[-OUTPUT_TAIL_CHARS:] if result else "",
+        job_id=result.job_id if result else None,
+    )
