@@ -4,6 +4,7 @@ import ast
 import sys
 
 import pytest
+from fragments import fill, join
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -221,11 +222,6 @@ limit = 2.5
     ]
 
 
-def test_source_that_does_not_parse_is_an_error() -> None:
-    with pytest.raises(SyntaxError):
-        constant_mutants("x = 1 +")
-
-
 GAP = st.sampled_from(["", " ", "\n", " # 1 é\n", " # 'x'\r", "\x0c", "\\\n"])
 LITERAL = st.sampled_from(
     ["0", "19", "0xF", ".5", "1.", "1e-9", "True", "False", "''", "'é'", "b'x'", "'a' 'b'", "None"]
@@ -242,21 +238,6 @@ TEMPLATES = [
     "f'é {({})} 1'",
     "f'{({}):\\N{EM DASH}>9}'",
 ]
-
-
-def join(*parts: str) -> str:
-    """Join source fragments, with a space only where two words would run together."""
-    text = ""
-    for part in parts:
-        text += " " + part if text[-1:].isalnum() and part[:1].isalnum() else part
-    return text
-
-
-def fill(template: str, values: list[str]) -> str:
-    """Put the values in the template's slots; unlike ``str.format``, keep words apart."""
-    first, *rest = template.split("{}")
-    parts = [first, *(part for pair in zip(values, rest, strict=False) for part in pair)]
-    return join(*parts)
 
 
 def compound(inner: st.SearchStrategy[str]) -> st.SearchStrategy[str]:

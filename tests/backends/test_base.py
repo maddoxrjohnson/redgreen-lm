@@ -87,19 +87,19 @@ def test_response_schema_is_part_of_the_system() -> None:
 
 
 @pytest.mark.parametrize(
-    "messages",
+    ("messages", "message"),
     [
-        (),
-        (USER_MSG, SYSTEM_MSG),
-        (SYSTEM_MSG, SYSTEM_MSG, USER_MSG),
-        (SYSTEM_MSG,),
-        (ASSISTANT_MSG,),
-        (SYSTEM_MSG, USER_MSG, ASSISTANT_MSG),
+        ((), "at least 1 item"),
+        ((USER_MSG, SYSTEM_MSG), "only be the first"),
+        ((SYSTEM_MSG, SYSTEM_MSG, USER_MSG), "only be the first"),
+        ((SYSTEM_MSG,), "last message must be a user message"),
+        ((ASSISTANT_MSG,), "last message must be a user message"),
+        ((SYSTEM_MSG, USER_MSG, ASSISTANT_MSG), "last message must be a user message"),
     ],
     ids=["empty", "system-not-first", "two-system", "system-only", "assistant-only", "prefill"],
 )
-def test_bad_messages_are_rejected(messages: tuple[ChatMessage, ...]) -> None:
-    with pytest.raises(ValidationError):
+def test_bad_messages_are_rejected(messages: tuple[ChatMessage, ...], message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
         request(messages=messages)
 
 
@@ -107,6 +107,19 @@ def test_good_messages_are_accepted() -> None:
     assert request(messages=[USER_MSG]).messages == (USER_MSG,)
     turns = (SYSTEM_MSG, USER_MSG, ASSISTANT_MSG, USER_MSG)
     assert request(messages=turns).messages == turns
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: ChatMessage(role="user", content="x", name="y"),  # type: ignore[call-arg]
+        lambda: request(notes="x"),
+        lambda: result(notes="x"),
+    ],
+)
+def test_extra_fields_are_rejected(build: Any) -> None:
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        build()
 
 
 def test_request_round_trips_through_json() -> None:

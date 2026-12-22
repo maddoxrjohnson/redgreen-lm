@@ -6,6 +6,7 @@ import signal
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -20,14 +21,15 @@ __all__ = ["clients", "log"]  # fixtures
 OTHER_ID = "sha256:" + "cd" * 32
 
 
-def wait_spares(warm: DockerSandbox, count: int | None = None) -> int:
-    def settled() -> bool:
-        return not warm._refills and count in (None, len(warm._spares))
-
+def wait_for(ready: Callable[[], object]) -> None:
     end = time.monotonic() + 10
-    while not settled() and time.monotonic() < end:
+    while not ready() and time.monotonic() < end:
         time.sleep(0.01)
-    assert settled()
+    assert ready()
+
+
+def wait_spares(warm: DockerSandbox, count: int | None = None) -> int:
+    wait_for(lambda: not warm._refills and count in (None, len(warm._spares)))
     return len(warm._spares)
 
 
@@ -156,8 +158,10 @@ def test_the_deadline_starts_when_the_container_is_acquired(log: Path, monkeypat
     start = DockerSandbox._start
 
     def slow(warm: DockerSandbox, key: tuple[str, ...]) -> pool._Container:
+        container = start(warm, key)
+        wait_for(lambda: runs(log))  # the client is up, so only the wait below counts
         time.sleep(0.6)
-        return start(warm, key)
+        return container
 
     monkeypatch.setattr(DockerSandbox, "_start", slow)
     assert sandbox().run([job("ok", timeout_s=0.2)])[0].error is None
@@ -180,9 +184,7 @@ def test_a_refill_that_ends_after_close_removes_its_own_spare(log: Path, monkeyp
     warm.run([job("ok", "2")])  # its refill now waits at the gate
     closer = threading.Thread(target=warm.close)
     closer.start()
-    end = time.monotonic() + 10
-    while not warm._closed and time.monotonic() < end:
-        time.sleep(0.01)
+    wait_for(lambda: warm._closed)
     gate.set()
     closer.join(10)
     assert (warm._spares, len(started), sorted(removed(log))) == (
@@ -196,9 +198,7 @@ def test_a_refill_that_ends_after_close_removes_its_own_spare(log: Path, monkeyp
 
 def test_an_interrupt_starts_no_pending_job(log: Path) -> None:
     def interrupt_once_napping() -> None:
-        end = time.monotonic() + 10
-        while not runs(log) and time.monotonic() < end:
-            time.sleep(0.01)
+        wait_for(lambda: runs(log))
         os.kill(os.getpid(), signal.SIGINT)
 
     threading.Thread(target=interrupt_once_napping).start()
@@ -248,11 +248,8 @@ def test_workers_and_spares_must_fit(workers: int, spares: int) -> None:
         DockerSandbox(workers=workers, spares=spares, docker=FAKE, resolve=Resolver())
 
 
+@pytest.mark.usefixtures("docker")
 def test_real_docker_runs_jobs_warm_and_cold_and_removes_every_container(monkeypatch: MP) -> None:
-    try:
-        subprocess.run(["docker", "info"], capture_output=True, timeout=30, check=True)
-    except (OSError, subprocess.SubprocessError):
-        pytest.skip("Docker is not available")
     names, taken, token_hex, take = (
         list[str](),
         list[str | None](),

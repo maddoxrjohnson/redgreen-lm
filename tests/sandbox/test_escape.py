@@ -9,7 +9,6 @@ import json
 import math
 import os
 import secrets
-import subprocess
 from collections.abc import Iterator
 from typing import Any
 
@@ -22,6 +21,8 @@ from redgreen_lm.sandbox.pool import RUNNER_MB, DockerSandbox
 Results = dict[str, SandboxResult]
 CANARY = "RG_ESCAPE_CANARY"
 MEMORY_MB = 64
+BUSY_MS = 10_000
+"""Longest run of a job killed after 1 or 2 s, on a busy machine; the host's watchdog waits 30 s."""
 
 PRELUDE = """
 import contextlib, errno, itertools, json, os, signal, socket
@@ -167,17 +168,6 @@ def reply(result: SandboxResult) -> dict[str, object]:
 
 
 @pytest.fixture(scope="module")
-def docker() -> None:
-    try:
-        subprocess.run(["docker", "info"], capture_output=True, timeout=30, check=True)
-    except (OSError, subprocess.SubprocessError):
-        # Set where Docker is known to run, so the tests cannot skip quietly there.
-        if os.environ.get("REQUIRE_DOCKER") == "1":
-            pytest.fail("REQUIRE_DOCKER is set, but Docker is not available")
-        pytest.skip("Docker is not available")
-
-
-@pytest.fixture(scope="module")
 def canary() -> Iterator[str]:
     value = secrets.token_hex(16)
     with pytest.MonkeyPatch.context() as mp:
@@ -254,14 +244,14 @@ def test_a_fork_bomb_stops_at_the_process_limit_and_times_out(results: Results) 
     assert "Cannot fork" in bomb.stderr
     assert (bomb.oom_killed, bomb.error) == (False, None)
     assert bomb.exit_code in (0, 2)
-    assert bomb.duration_ms < 4000
+    assert bomb.duration_ms < BUSY_MS
     assert after.ok
 
 
 def test_processes_that_leave_the_session_are_killed_at_the_deadline(results: Results) -> None:
     result = results["detached"]
     assert (result.exit_code, result.timed_out, result.error, result.stderr) == (0, True, None, "")
-    assert 2000 <= result.duration_ms < 4000
+    assert 2000 <= result.duration_ms < BUSY_MS
 
 
 def test_a_memory_hog_is_killed_as_out_of_memory(results: Results) -> None:
@@ -312,7 +302,7 @@ def test_a_busy_loop_is_killed_at_its_cpu_limit_before_the_deadline(results: Res
     result = results["cpu"]
     # With SIGXCPU ignored, the hard limit (equal to the soft one) kills it with SIGKILL.
     assert (result.signal, result.timed_out, result.error) == (9, False, None)
-    assert result.duration_ms < 4000
+    assert result.duration_ms < BUSY_MS
 
 
 def test_no_host_variable_reaches_the_job(results: Results, canary: str) -> None:

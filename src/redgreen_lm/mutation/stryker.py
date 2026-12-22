@@ -12,8 +12,8 @@ from collections.abc import Iterable, Mapping
 from redgreen_lm import __version__
 from redgreen_lm.common.hashing import JsonValue
 from redgreen_lm.common.records import MutantRunRecord
+from redgreen_lm.mutation.source import PYTHON_NEWLINE
 
-_PYTHON_NEWLINE = re.compile(r"\r\n|\r|\n")
 # The viewer is JavaScript, where two more characters end a line.
 _VIEWER_NEWLINE = re.compile(r"\r\n|[\r\n\u2028\u2029]")
 
@@ -41,8 +41,8 @@ def stryker_report(
     """Return the mutation report of one task as JSON data, with mutants in record order.
 
     A mutant that was never judged is ``Ignored``, with the reason: one that is equivalent or a
-    duplicate, or whose sandbox failed. For one that ran, the reason is the end of the test
-    output, if there was any.
+    duplicate, or whose sandbox failed. For one that ran, the reason is the record's
+    ``output_tail``, if it is not empty.
 
     Args:
         files: Path to original text of every file to show, mutated or not.
@@ -82,7 +82,7 @@ class _Source:
 
     def __init__(self, text: str) -> None:
         self.text = text
-        self._python_lines = [0, *(match.end() for match in _PYTHON_NEWLINE.finditer(text))]
+        self._python_lines = [0, *(match.end() for match in PYTHON_NEWLINE.finditer(text))]
         self._python_lines.append(len(text) + 1)  # the last line includes the end of the text
         self._viewer_lines = [0, *(match.end() for match in _VIEWER_NEWLINE.finditer(text))]
 

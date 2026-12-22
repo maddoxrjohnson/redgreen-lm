@@ -67,8 +67,9 @@ RelativePath = Annotated[str, StringConstraints(min_length=1), AfterValidator(_c
 """A relative POSIX path, compared exactly (case-sensitive, as on Linux).
 
 It has no empty, ``.`` or ``..`` segments (so no leading or trailing ``/``), no backslash or
-drive letter, no C0 or C1 control characters, no bidirectional formatting, zero-width or
-byte-order-mark characters, and no Unicode line or paragraph separators. It is in
+drive letter, no C0 or C1 control characters, no bidirectional formatting characters, none of
+the zero-width characters U+200B to U+200D, no byte-order mark, and no Unicode line or
+paragraph separators. It is in
 Unicode normal form NFC, at most 1024 UTF-8 bytes long, with segments of at most 255.
 """
 
@@ -376,8 +377,9 @@ class MutantRunRecord(Record):
             those of ``redgreen_lm.mutation.equivalence.Verdict``.
         status: How the tests fared, set exactly when ``verdict`` is ``"distinct"``.
         duration_ms: Time the run took in milliseconds, set exactly when ``status`` is.
-        output_tail: The end of the test output, at most ``OUTPUT_TAIL_CHARS`` characters;
-            empty when the mutant did not run.
+        output_tail: The end of the test output that the sandbox kept, at most
+            ``OUTPUT_TAIL_CHARS`` characters; empty when the mutant did not run. The sandbox
+            keeps the start of a stream that is longer than its limit.
         job_id: ``SandboxJob.job_id`` of the run, set exactly when ``status`` is (a job was
             submitted even when the sandbox then failed).
     """
@@ -440,7 +442,7 @@ AnyRecord = Annotated[
     TaskRecord | GenerationRecord | VerificationRecord | ScoreRecord | MutantRunRecord,
     Field(discriminator="kind"),
 ]
-"""Any concrete record, told apart by its ``kind``."""
+"""Any of the records above, told apart by its ``kind``; a ``Report`` is not one of them."""
 
 ANY_RECORD_ADAPTER: TypeAdapter[AnyRecord] = TypeAdapter(AnyRecord)
-"""Validates any concrete record from Python data or JSON."""
+"""Validates an ``AnyRecord`` from Python data or JSON."""
