@@ -11,13 +11,21 @@ open-weight base model:
 ## Status
 
 The project is in early development. There are no results, no trained adapters and no released
-packages yet. The repository currently holds the package skeleton and the development tooling.
+packages yet. The repository currently holds the parts that the data and evaluation pipelines
+will be built on: a sandbox for running untrusted code, a mutation engine for Python, the record
+and report schemas, and the development tooling.
 
 ## Repository layout
 
 ```
-src/redgreen_lm/   the Python package
+src/redgreen_lm/
+  common/          record schemas, content ids, JSONL files and cost metering
+  backends/        the interface to inference backends, with a stub for tests
+  sandbox/         runs untrusted code in locked-down Docker containers
+  mutation/        makes mutants of Python code and marks the equivalent ones
+  report/          the schema of evaluation reports
 tests/             the test suite
+tools/             scripts that time a training run, locally or on Modal
 tools/guard/       the leak guard and its policy
 tools/hooks/       git hooks that run the leak guard
 ```
@@ -25,7 +33,8 @@ tools/hooks/       git hooks that run the leak guard
 ## Development
 
 Requirements: Python 3.12 or later, [uv](https://docs.astral.sh/uv/) and
-[gitleaks](https://github.com/gitleaks/gitleaks) on your `PATH`.
+[gitleaks](https://github.com/gitleaks/gitleaks) on your `PATH`. The tests that start real
+sandbox containers also need Docker, and are skipped without it.
 
 ```sh
 uv sync --locked
