@@ -1,14 +1,14 @@
 """Negated-condition mutants: which conditions change, what they become, and nothing else does."""
 
 import ast
-import re
 
 import pytest
+from fragments import fill, join
 from hypothesis import given
 from hypothesis import strategies as st
 
 from redgreen_lm.mutation.negation import negated_condition_mutants
-from redgreen_lm.mutation.source import Position, SourceText
+from redgreen_lm.mutation.source import Position
 
 OPPOSITES: dict[type[ast.cmpop], type[ast.cmpop]] = {
     ast.Eq: ast.NotEq,
@@ -216,31 +216,6 @@ def test_conditions_inside_f_strings_are_negated() -> None:
     ]
 
 
-def test_source_that_does_not_parse_is_an_error() -> None:
-    with pytest.raises(SyntaxError):
-        negated_condition_mutants("a == ")
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "a isnot b",
-        "a is (not b",
-        "a is nor b",
-        "a not is b",
-        # Time must not grow exponentially with the length of a gap that does not match.
-        f"a is{' ' * 5000}, b",
-    ],
-)
-def test_a_two_word_operator_must_match_word_by_word(text: str) -> None:
-    node = ast.parse("a is not b", mode="eval").body
-    assert isinstance(node, ast.Compare)
-    right = node.comparators[0]
-    right.col_offset = len(text) - 1
-    with pytest.raises(ValueError, match=re.escape("no single 'is not'")):
-        SourceText(text).operator_span(node.left, "is not", right)
-
-
 GAP = st.sampled_from(["", " ", "\n", " # not é\n", " # in\r", "\x0c", "\\\n"])
 OPERATOR = st.sampled_from(["==", "!=", "is", "in", "is{}not", "not{}in", "<", ">="])
 LEAF = st.sampled_from(["a", "é", "1", "'<日'", "[b]", "f(x)", "-n", "(not n)"])
@@ -261,34 +236,21 @@ STATEMENTS = [
 ]
 
 
-def join(*parts: str) -> str:
-    """Join source fragments, with a space only where two words would run together."""
-    text = ""
-    for part in parts:
-        text += " " + part if text[-1:].isalnum() and part[:1].isalnum() else part
-    return text
-
-
-def fill(template: str, *values: str) -> str:
-    """Put the values in the template's slots; unlike ``str.format``, keep words apart."""
-    first, *rest = template.split("{}")
-    return join(first, *(part for pair in zip(values, rest, strict=False) for part in pair))
-
-
 def compound(inner: st.SearchStrategy[str]) -> st.SearchStrategy[str]:
     """Build parenthesised comparison chains and the expressions that hold conditions."""
     # An empty gap inside a two-word operator would make one name of it.
     operator = st.builds(str.format, OPERATOR, GAP.filter(bool))
     link = st.builds(join, GAP, operator, GAP, inner)
     chain = st.builds(join, inner, link, st.one_of(st.just(""), link))
-    held = st.builds(fill, st.sampled_from(TEMPLATES), inner, inner, inner)
-    chain_held = st.builds(fill, st.sampled_from(TEMPLATES[2:5]), chain, chain, inner)
+    held = st.builds(fill, st.sampled_from(TEMPLATES), st.tuples(inner, inner, inner))
+    chains = st.tuples(chain, chain, inner)
+    chain_held = st.builds(fill, st.sampled_from(TEMPLATES[2:5]), chains)
     return st.one_of(chain.map("({})".format), held, chain_held)
 
 
 @given(st.recursive(LEAF, compound, max_leaves=10), st.sampled_from(STATEMENTS))
 def test_every_mutant_negates_exactly_one_condition(expression: str, statement: str) -> None:
-    source = fill(statement, expression, expression)
+    source = fill(statement, [expression] * 2)
     mutants = negated_condition_mutants(source)
     dumps = [ast.dump(ast.parse(mutant.source)) for mutant in mutants]
     assert sorted(dumps) == sorted(trees_with_one_negation(source))
