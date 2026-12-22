@@ -1,9 +1,9 @@
 """Removed validation mutants: which asserts and guards go, and which checks stay."""
 
 import ast
-import re
 
 import pytest
+from blocks import ENDING, Clauses, line_of, modules, trees_with_one_removal
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -15,14 +15,13 @@ def binds(node: ast.AST | None) -> bool:
     return node is not None and any(isinstance(item, ast.NamedExpr) for item in ast.walk(node))
 
 
-def is_check(lines: list[bytes], statement: ast.stmt) -> bool:
+def is_check(statement: ast.stmt) -> bool:
     match statement:
         case ast.Assert(test=test, msg=message):
             return not binds(test) and not binds(message)
         case ast.If(test=test, body=body, orelse=[]):
-            line = lines[statement.lineno - 1][statement.col_offset :]
             last = body[-1]
-            if not isinstance(last, ast.Raise) or last.exc is None or line.startswith(b"elif"):
+            if not isinstance(last, ast.Raise) or last.exc is None:
                 return False
             raised = last.exc.func if isinstance(last.exc, ast.Call) else last.exc
             stops = isinstance(raised, ast.Name) and raised.id in (
@@ -34,38 +33,11 @@ def is_check(lines: list[bytes], statement: ast.stmt) -> bool:
     return False
 
 
-def targets(source: str, tree: ast.AST) -> list[tuple[list[ast.stmt], int]]:
-    """Return each check as its body and its index there, in source order."""
-    lines = re.split(rb"\r\n|\r|\n", source.encode())
-    found = []
-    for node in ast.walk(tree):
-        for _, value in ast.iter_fields(node):
-            if isinstance(value, list):
-                found += [
-                    (value, i)
-                    for i, item in enumerate(value)
-                    if isinstance(item, ast.stmt) and is_check(lines, item)
-                ]
-    return sorted(
-        found, key=lambda target: (target[0][target[1]].lineno, target[0][target[1]].col_offset)
-    )
-
-
-def trees_with_one_removal(source: str) -> list[str]:
-    """Return a dump of the parsed source for each check, with only that check gone."""
-    dumps = []
-    for index in range(len(targets(source, ast.parse(source)))):
-        tree = ast.parse(source)
-        body, position = targets(source, tree)[index]
-        body[position : position + 1] = [] if len(body) > 1 else [ast.Pass()]
-        dumps.append(ast.dump(tree))
-    return dumps
-
-
 def checked_sources(source: str) -> list[str]:
     """Return the mutated sources, after checking that each removes exactly one check."""
     sources = [mutant.source for mutant in validation_mutants(source)]
-    assert [ast.dump(ast.parse(text)) for text in sources] == trees_with_one_removal(source)
+    dumps = [ast.dump(ast.parse(text)) for text in sources]
+    assert dumps == trees_with_one_removal(source, is_check)
     return sources
 
 
@@ -296,14 +268,6 @@ SIMPLE = st.one_of(
     st.builds("assert {}{}".format, CONDITION, st.sampled_from(["", ", 'é;#'", ", (y := 1)"])),
     RAISE,
 )
-SEPARATOR = st.sampled_from(["; ", ";", " ;\t", "; \\\n  ", " \\\r; ", "; \\\r\n", "\x0c;"])
-ENDING = st.sampled_from(["", "", ";", "  # c; é", "; # c", " \\\n# c", "  # c\\"])
-LINE = st.builds(
-    lambda first, rest, ending: first + "".join(rest) + ending,
-    SIMPLE,
-    st.lists(st.tuples(SEPARATOR, SIMPLE).map("".join), max_size=2),
-    ENDING,
-)
 # A line whose last statement raises, to end the body of a guard.
 RAISING = st.builds(
     lambda first, last, ending: first + last + ending,
@@ -311,69 +275,32 @@ RAISING = st.builds(
     RAISE,
     ENDING,
 )
-# Clauses as their extra indentation and header. A clause followed by a deeper one has no body
-# of its own.
-COMPOUND = st.sampled_from(
-    [
-        [(0, "if {}:")],
-        [(0, "if {}:")],
-        [(0, "if {}:")],
-        [(0, "if x:"), (0, "else:"), (1, "if {}:")],
-        [(0, "if {}:"), (0, "elif {}:")],
-        [(0, "if {}:"), (0, "elif y:"), (0, "else:")],
-        [(0, "if x:"), (0, "else:"), (1, "if {}:")],
-        [(0, "if x:"), (0, "else:"), (1, "if y:"), (1, "elif {}:")],
-        [(0, "for i in z:"), (0, "else:")],
-        [(0, "def f():")],
-        [(0, "try:"), (0, "except E:"), (0, "finally:")],
-        [(0, "match k:"), (1, "case 1:")],
-    ]
+GUARDS: list[Clauses] = [
+    [(0, "if {}:")],
+    [(0, "if {}:")],
+    [(0, "if {}:")],
+    [(0, "if x:"), (0, "else:"), (1, "if {}:")],
+    [(0, "if {}:"), (0, "elif {}:")],
+    [(0, "if {}:"), (0, "elif y:"), (0, "else:")],
+    [(0, "if x:"), (0, "else:"), (1, "if {}:")],
+    [(0, "if x:"), (0, "else:"), (1, "if y:"), (1, "elif {}:")],
+    [(0, "for i in z:"), (0, "else:")],
+    [(0, "def f():")],
+    [(0, "try:"), (0, "except E:"), (0, "finally:")],
+    [(0, "match k:"), (1, "case 1:")],
+]
+# Each clause with a condition of its own.
+GUARDED = st.builds(
+    lambda clauses, conditions: [
+        (level, header.format(condition))
+        for (level, header), condition in zip(clauses, conditions, strict=False)
+    ],
+    st.sampled_from(GUARDS),
+    st.lists(CONDITION, min_size=4, max_size=4),
 )
 
 
-@st.composite
-def block(draw: st.DrawFn, depth: int) -> list[tuple[int, str]]:
-    """Return logical lines as their indentation level and text, with nested blocks."""
-    lines: list[tuple[int, str]] = []
-    for _ in range(draw(st.integers(1, 3))):
-        if not depth or not draw(st.integers(0, 2)):
-            lines.append((0, draw(LINE)))
-            continue
-        clauses = draw(COMPOUND)
-        for index, (level, form) in enumerate(clauses):
-            header = form.format(draw(CONDITION))
-            if index + 1 < len(clauses) and clauses[index + 1][0] > level:
-                lines.append((level, header))
-            elif draw(st.booleans()):
-                lines.append((level, f"{header} {draw(st.one_of(RAISING, LINE))}"))
-            else:
-                lines.append((level, header))
-                lines += [(level + 1 + inner, text) for inner, text in draw(block(depth - 1))]
-                # Most bodies end in a raise, so that most "if" statements are guards.
-                if draw(st.integers(0, 3)) < 3:
-                    lines.append((level + 1, draw(RAISING)))
-    return lines
-
-
-@st.composite
-def sources(draw: st.DrawFn) -> str:
-    """Return a module, with blank lines, comments and continuations between the lines."""
-    text = draw(st.sampled_from(["", "", "\x0c", "\\\n"]))
-    newline = ""
-    unit = draw(st.sampled_from(["    ", "\t"]))
-    for level, line in draw(block(2)):
-        newline = draw(st.sampled_from(["\n", "\r\n", "\r"]))
-        indent = draw(st.sampled_from(["", "\x0c"])) + unit * level
-        text += draw(
-            st.sampled_from(["", "", f"{newline}", f"  # é;\\{newline}", f"\x0c{newline}"])
-        )
-        # The tokenizer reports a TabError after a "\" line indented with tabs.
-        text += f"{indent}\\{newline}" * draw(st.integers(0, 2 if unit == "    " else 0))
-        text += indent + line + newline
-    return text.removesuffix(newline) if draw(st.booleans()) else text
-
-
-@given(sources())
+@given(modules(line_of(SIMPLE), GUARDED, RAISING))
 def test_every_mutant_removes_exactly_one_check(source: str) -> None:
     mutants = validation_mutants(source)
     checked_sources(source)
