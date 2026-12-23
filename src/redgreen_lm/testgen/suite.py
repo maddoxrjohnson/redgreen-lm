@@ -7,11 +7,13 @@ found, not inherited ones or those inside other statements.
 
 import ast
 import re
-from collections.abc import Collection
+from collections import Counter
+from collections.abc import Collection, Mapping
 from typing import TypeGuard
 
 from redgreen_lm.common.records import MutantRunRecord
-from redgreen_lm.testgen.corpus.base import TESTS_PATH
+from redgreen_lm.mutation.source import quiet_compiler
+from redgreen_lm.testgen.corpus.base import TESTS_PATH, names_in
 
 type _Test = ast.FunctionDef | ast.AsyncFunctionDef
 
@@ -40,7 +42,7 @@ def list_tests(source: str) -> tuple[str, ...]:
     Raises:
         SyntaxError: if the source is not valid Python.
     """
-    found = (name for node in ast.parse(source).body for name, _ in _tests(node))
+    found = (name for node in _parse(source).body for name, _ in _tests(node))
     return tuple(dict.fromkeys(found))
 
 
@@ -64,7 +66,7 @@ def keep_tests(source: str, names: Collection[str]) -> str:
     if unknown := set(names).difference(listed):
         raise ValueError(f"no such tests: {', '.join(sorted(unknown))}")
     dropped: list[_Test | ast.ClassDef] = []
-    for node in ast.parse(source).body:
+    for node in _parse(source).body:
         if tests := _tests(node):
             out = [test for name, test in tests if name not in names]
             if isinstance(node, ast.ClassDef) and len(out) == len(tests):
@@ -85,6 +87,63 @@ def keep_tests(source: str, names: Collection[str]) -> str:
     if not whole:
         raise ValueError("cannot cut tests out of this file by whole lines")
     return text
+
+
+def rename_tests(source: str, names: Mapping[str, str]) -> str:
+    """Return the file with new names for some of its tests; nothing else in it changes.
+
+    Args:
+        source: The text of the file, without carriage returns.
+        names: Old name to new name. A method stays in its class.
+
+    Raises:
+        SyntaxError: if the source is not valid Python.
+        ValueError: if the file has no test of one of the old names, if a new name is taken or is
+            no name for a test, or if a name is not on the line of its ``def``.
+    """
+    lines = source.split("\n")
+    for node in _parse(source).body:
+        for name, test in _tests(node):
+            if name in names:
+                new = rf"\g<1>{names[name].split('::')[-1]}"
+                lines[test.lineno - 1] = re.sub(
+                    r"(\bdef\s+)\w+", new, lines[test.lineno - 1], count=1
+                )
+    text = "\n".join(lines)
+    listed = list_tests(source)
+    if not names.keys() <= set(listed) or list_tests(text) != tuple(
+        names.get(name, name) for name in listed
+    ):
+        raise ValueError(f"cannot rename the tests of this file: {dict(names)}")
+    return text
+
+
+def drop_unused_imports(source: str) -> str:
+    """Return the file without what it imports at its top level and never reads.
+
+    Tests that were cut out leave such imports behind. A statement that keeps some of its names is
+    written anew, on one line. One that shares a line with another statement stays as it is.
+
+    Args:
+        source: The text of the file, without carriage returns.
+
+    Raises:
+        SyntaxError: if the source is not valid Python.
+    """
+    module = _parse(source)
+    used = names_in(module, ast.Load) | {"*"}
+    ends = Counter(line for node in module.body for line in {node.lineno, node.end_lineno})
+    lines = source.split("\n")
+    for node in reversed(module.body):  # from the end, so that the line numbers stay right
+        if not isinstance(node, ast.Import | ast.ImportFrom):
+            continue
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            continue
+        names = [one for one in node.names if (one.asname or one.name).split(".")[0] in used]
+        if len(names) < len(node.names) and ends[node.lineno] == ends[node.end_lineno] == 1:
+            node.names = names
+            lines[node.lineno - 1 : node.end_lineno] = [ast.unparse(node)] if names else []
+    return "\n".join(lines)
 
 
 def kills(run: MutantRunRecord) -> dict[str, bool]:
@@ -115,6 +174,12 @@ def kills(run: MutantRunRecord) -> dict[str, bool]:
         name, outcome = lines[-1]
         found = _killing(found) if outcome else found | {name: True}
     return found
+
+
+def _parse(source: str) -> ast.Module:
+    """Return the syntax tree of a file, without warnings about its text."""
+    with quiet_compiler():
+        return ast.parse(source)
 
 
 def _killing(found: dict[str, bool]) -> dict[str, bool]:
