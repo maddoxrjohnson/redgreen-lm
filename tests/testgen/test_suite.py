@@ -11,7 +11,14 @@ from redgreen_lm.common.records import OUTPUT_TAIL_CHARS, MutantRunRecord
 from redgreen_lm.mutation.runner import Target, mutant_status, run_baseline, run_mutants
 from redgreen_lm.sandbox.pool import DockerSandbox
 from redgreen_lm.testgen.corpus.base import CODE_PATH, TESTS_PATH
-from redgreen_lm.testgen.suite import VERBOSE_ARGV, keep_tests, kills, list_tests
+from redgreen_lm.testgen.suite import (
+    VERBOSE_ARGV,
+    drop_unused_imports,
+    keep_tests,
+    kills,
+    list_tests,
+    rename_tests,
+)
 
 ID = content_id({"task": 1})
 
@@ -147,6 +154,82 @@ def test_a_file_that_cutting_lines_would_break_is_refused(above: str) -> None:
 def test_unknown_names_are_refused() -> None:
     with pytest.raises(ValueError, match="no such tests: helper, test_x"):
         keep_tests(SOURCE, ["test_x", "test_first", "helper"])
+
+
+@pytest.mark.parametrize(
+    ("line", "left"),
+    [
+        ("import os", ""),
+        ("import os  # for the files", ""),
+        ("import used", None),
+        ("import used  # why", None),
+        ("from a import (\n    used,\n)", None),
+        ("import used.inner", None),
+        ("import os\nimport re", ""),
+        ("import os\nimport used\nimport re, sys", "import used\n"),
+        ("import other.used", ""),
+        ("import os as used", None),
+        ("import used as os", ""),
+        ("import os, used, re", "import used\n"),
+        ("from a.b import c", ""),
+        ("from . import (  # both\n    c as used,\n    used as c,\n)", "from . import c as used\n"),
+        ("from a import *", None),
+        ("from __future__ import annotations", None),
+        ("import os; import used", None),
+        ("import used; from a import (\n    b)", None),
+        ("from a import (\n    b); import used", None),
+        ("x = 1; import os", None),
+        ("if True:\n    import os", None),
+        ("import written", ""),
+    ],
+)
+def test_unused_imports_are_dropped(line: str, left: str | None) -> None:
+    rest = "# about it\n\ndef test_a():\n    written = used.f('os')\n"
+    expected = f"{line}\n" if left is None else left
+    assert drop_unused_imports(f"{line}\n{rest}") == expected + rest
+
+
+def test_tests_get_new_names() -> None:
+    names = {"test_first": "test_2", "Cases::test_async": "Cases::test_empty_text"}
+    text = SOURCE.replace("def test_first():", "def test_2():")
+    text = text.replace("def test_async(", "def test_empty_text(")
+    assert rename_tests(SOURCE, names) == text
+    assert rename_tests(SOURCE, {}) == SOURCE
+    # Two names can change places, and all definitions of a name change.
+    source = "def test_a(): pass\ndef test_b(): test_a\ndef test_a(): pass\n"
+    assert rename_tests(source, {"test_a": "test_b", "test_b": "test_a"}) == (
+        "def test_b(): pass\ndef test_a(): test_a\ndef test_b(): pass\n"
+    )
+    assert rename_tests("def   test_a(): 'def f'\n", {"test_a": "test_b"}) == (
+        "def   test_b(): 'def f'\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("test_other", "test_x"),
+        ("helper", "test_x"),
+        ("test_first", "first"),
+        ("test_first", "Cases::test_x"),
+        ("Cases::test_empty", "test_x"),
+        ("Cases::test_empty", "Cases::test_async"),
+    ],
+)
+def test_names_that_do_not_fit_are_refused(old: str, new: str) -> None:
+    with pytest.raises(ValueError, match="cannot rename"):
+        rename_tests(SOURCE, {old: new})
+
+
+def test_a_name_that_is_not_beside_its_def_is_refused() -> None:
+    with pytest.raises(ValueError, match="cannot rename"):
+        rename_tests("def \\\n  test_a(): pass\n", {"test_a": "test_b"})
+
+
+@pytest.mark.filterwarnings("error")
+def test_odd_escapes_give_no_warning() -> None:
+    source = "import os\ndef test_a(): '\\.'\ndef test_b(): pass\n"
+    assert drop_unused_imports(keep_tests(source, ["test_a"])) == "def test_a(): '\\.'\n"
 
 
 def run_record(status: str | None, *lines: str) -> MutantRunRecord:
