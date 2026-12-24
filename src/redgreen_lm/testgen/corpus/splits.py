@@ -13,6 +13,7 @@ from itertools import combinations
 from typing import Literal
 
 from redgreen_lm.common.hashing import content_id
+from redgreen_lm.common.records import ContentId, Name, Record
 from redgreen_lm.testgen.corpus.base import CorpusRecord
 from redgreen_lm.testgen.corpus.clusters import cluster, code_runs, link
 
@@ -94,6 +95,26 @@ They were found by reading the records that were left once the slice was taken. 
 two BigCodeBench records in one cluster: that would change which clusters are in the slice, and
 the new ones would not have been read.
 """
+
+
+class SplitRecord(Record):
+    """Where one corpus record goes.
+
+    Attributes:
+        record_id: Id of the corpus record.
+        dataset: Its dataset.
+        source_id: Its id within the dataset.
+        place: What ``assign`` returned for it.
+        lineage: Its cluster, from ``cluster``. ``assign`` never cuts one.
+    """
+
+    kind: Literal["split"] = "split"
+    record_id: ContentId
+    dataset: Name
+    source_id: Name
+    place: Place
+    lineage: Name
+
 
 EXAMPLE = re.compile(r">>>|[-=]>|==|➞|\b(?:examples?|e\.g)\b", re.IGNORECASE)
 """What marks an example in a description."""

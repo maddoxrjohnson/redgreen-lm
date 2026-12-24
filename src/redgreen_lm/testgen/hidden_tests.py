@@ -40,8 +40,15 @@ RECIPE = "hidden_tests"
 MAX_SHOWN = 4
 """Most tests that are shown. It keeps the number of choices small for a long file."""
 
-PASSES = 3
-"""How often the target must pass on the real code."""
+REPEATS = 3
+"""How often a choice must hold in a row, as some mutants make the code random."""
+
+LIMITS = SandboxLimits(timeout_s=120)
+"""Limits of the tests on the real code.
+
+A few records take about 30 s. The timeout is far above that, so that a busy machine does not decide
+which records can be used.
+"""
 
 
 @dataclass(frozen=True)
@@ -62,6 +69,19 @@ class Choice:
 def all_tests(record: CorpusRecord) -> Target:
     """Return the target whose mutant runs ``choose`` needs: the record with all its tests."""
     return Target(record.id, record.id, record.files, CODE_PATH, VERBOSE_ARGV)
+
+
+def run_tests(sandbox: Sandbox, target: Target, limits: SandboxLimits = LIMITS) -> Baseline:
+    """Return the run of a target's tests on its code as it is.
+
+    Raises:
+        RuntimeError: if the sandbox failed, twice in a row. That says nothing about the code, so
+            it must not count as a result.
+    """
+    found = run_baseline(sandbox, target, limits)
+    if found.result.error is not None:
+        raise RuntimeError(f"the sandbox failed on {target.task_id}: {found.result.error}")
+    return found
 
 
 def choose(record: CorpusRecord, runs: Iterable[MutantRunRecord]) -> Iterator[Choice]:
@@ -111,21 +131,22 @@ def choose(record: CorpusRecord, runs: Iterable[MutantRunRecord]) -> Iterator[Ch
 def confirmed(sandbox: Sandbox, record: CorpusRecord, choice: Choice) -> bool:
     """Return whether a choice also holds when its two files run on their own.
 
-    Both must pass on the real code, the target ``PASSES`` times. On every mutant in ``killed``
-    the shown tests must pass and the target must not. A sandbox error counts against the choice.
+    Both must pass on the real code, the target ``REPEATS`` times. On every mutant in ``killed``
+    the shown tests must pass and the target must not, also ``REPEATS`` times.
 
     Raises:
         ValueError: if a run in ``killed`` is not of this record.
+        RuntimeError: if the sandbox failed, as for ``run_tests``.
     """
     shown, target = _files(record, choice)
     mutants = [_mutated(record, run) for run in choice.killed]
 
-    def run(code: str, tests: str, limits: SandboxLimits | None = None) -> Baseline:
+    def run(code: str, tests: str, limits: SandboxLimits = LIMITS) -> Baseline:
         files = {CODE_PATH: code, TESTS_PATH: tests}
-        return run_baseline(sandbox, Target(record.id, record.id, files, CODE_PATH), limits)
+        return run_tests(sandbox, Target(record.id, record.id, files, CODE_PATH), limits)
 
     timeout_s = 0.0
-    for tests in (shown, *[target] * PASSES):
+    for tests in (shown, *[target] * REPEATS):
         real = run(record.code, tests)
         if not real.passed:
             return False
@@ -134,7 +155,7 @@ def confirmed(sandbox: Sandbox, record: CorpusRecord, choice: Choice) -> bool:
     return all(
         run(code, shown, limits).passed
         and run(code, target, limits).reason in ("tests_failed", "timeout", "runtime_error")
-        for code in mutants
+        for code in mutants * REPEATS
     )
 
 

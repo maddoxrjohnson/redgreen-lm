@@ -2,6 +2,7 @@
 
 import ast
 import re
+import threading
 import warnings
 from bisect import bisect_right
 from collections.abc import Iterable, Iterator
@@ -24,15 +25,20 @@ _FILLER = r"(?:[\s\\()]++|#[^\r\n]*+)*+"
 _WORD_GAP = r"(?:[\s\\]++|#[^\r\n]*+)++"
 
 
+_FILTERS = threading.RLock()
+"""Held while the warning filters are changed: the whole process shares them."""
+
+
 @contextmanager
 def quiet_compiler() -> Iterator[None]:
     """Ignore ``SyntaxWarning`` inside the block, then restore the caller's warning filters.
 
     The parser and compiler warn about valid code, such as an invalid escape in a string or
     ``x is 1``; each mutant of such code would otherwise print the warning again, or raise it
-    under ``-W error``. Like ``warnings.catch_warnings``, this is not thread-safe.
+    under ``-W error``. Threads that use this wait for one another; it is not safe beside
+    other code that changes the filters in another thread.
     """
-    with warnings.catch_warnings():
+    with _FILTERS, warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
         yield
 
