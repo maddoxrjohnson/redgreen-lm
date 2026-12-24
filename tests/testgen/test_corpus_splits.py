@@ -1,6 +1,5 @@
 """Splits of a corpus, on made-up functions."""
 
-import re
 from collections.abc import Iterable, Sequence
 from itertools import pairwise
 
@@ -79,20 +78,15 @@ def test_defaults() -> None:
     assert [found.count(place) for place in ("test", "validation", "train")] == [100, 16, 85]
 
 
-@pytest.mark.parametrize(
-    ("split", "place"),
-    [("train", "train"), ("validation", "train"), ("test", "unused"), ("prompt", "unused")],
-)
-def test_only_some_splits_of_mbpp_are_used(split: str, place: Place) -> None:
-    assert places([record("mbpp", range(9), split=split)]) == [place]
+@pytest.mark.parametrize("split", ["train", "validation", "test", "prompt"])
+def test_all_splits_of_mbpp_are_used(split: str) -> None:
+    assert places([record("mbpp", range(9), split=split)]) == ["train"]
 
 
 def test_records_that_fail_are_in_no_split_and_do_not_count_for_the_slice() -> None:
     big, mbpp = unrelated("bigcodebench", 9), unrelated("mbpp", 2)
     found = places([*big, *mbpp], failed=[*big[:4], mbpp[0]], slice_size=5)
     assert found == ["failed"] * 4 + ["test"] * 5 + ["failed", "train"]
-    unused = record("mbpp", range(9), split="test")
-    assert places([unused], failed=[unused]) == ["failed"]
 
 
 def test_humaneval_is_test_whatever_its_result() -> None:
@@ -184,14 +178,14 @@ def test_what_is_in_a_cluster_with_a_near_record_is_near_too() -> None:
     # next two in a cluster with the second, the last one only through the other.
     human = record("humaneval", range(40), "")
     fails = record("mbpp", [*range(25), *range(40, 55)], "a1 b2 c3 d4 e5 f6 g7 h8")
-    unused = record("mbpp", range(60, 90), "c3 d4 e5 f6 g7 h8 i9 j0", split="test")
+    middle = record("mbpp", range(60, 90), "c3 d4 e5 f6 g7 h8 i9 j0")
     last = record("mbpp", range(90, 120), "e5 f6 g7 h8 i9 j0 k1 l2")
     other = record("mbpp", range(120, 150), "")
-    clusters = cluster([human, fails, unused, last, other])
+    clusters = cluster([human, fails, middle, last, other])
     assert clusters[fails.id] == clusters[last.id] != clusters[human.id]
     assert places([human, last, other]) == ["test", "train", "train"]
-    assert places([human, fails, unused, last, other], failed=[fails]) == [
-        "test", "failed", "unused", "near_test", "train",
+    assert places([human, fails, middle, last, other], failed=[fails]) == [
+        "test", "failed", "near_test", "near_test", "train",
     ]  # fmt: skip
 
 
@@ -245,11 +239,17 @@ def test_twins_of_the_slice_are_dropped_but_do_not_change_it(
 
 
 def test_lists_of_twins() -> None:
-    assert (len(KNOWN_TWINS), len(SLICE_TWINS)) == (43, 23)
-    names = "humaneval/HumanEval|mbpp|bigcodebench/BigCodeBench"
+    assert (len(KNOWN_TWINS), len(SLICE_TWINS)) == (197, 47)
+    ids = {
+        "humaneval/HumanEval": range(164),
+        "mbpp": range(1, 975),
+        "bigcodebench/BigCodeBench": range(1140),
+    }
     for pair in KNOWN_TWINS | SLICE_TWINS:
         assert len(pair) == 2
-        assert all(re.fullmatch(rf"({names})/[0-9]+", one) for one in pair)
+        for one in pair:
+            name, number = one.rsplit("/", 1)
+            assert int(number) in ids[name], one
 
 
 def test_records_of_bigcodebench_stay_together_through_one_that_fails() -> None:

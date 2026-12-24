@@ -1,5 +1,6 @@
 """Building the training data in stages, on small made-up datasets."""
 
+import gc
 import os
 import queue
 import signal
@@ -254,7 +255,7 @@ def test_a_run_of_a_record_in_no_split_is_refused(executor: Executor) -> None:
 
 
 def test_only_records_for_training_and_validation_are_used() -> None:
-    places: tuple[Place, ...] = ("train", "validation", "test", "near_test", "failed", "unused")
+    places: tuple[Place, ...] = ("train", "validation", "test", "near_test", "failed")
     rows = {place: record("mbpp", place.replace("_", "")) for place in places}
     splits = [row(one, place) for place, one in rows.items()]
     assert in_splits(rows.values(), splits[::-1]) == [
@@ -370,6 +371,17 @@ def fail(sandbox: FakeDocker) -> None:
     raise RuntimeError("no more")
 
 
+@pytest.fixture
+def no_collections() -> Iterator[None]:
+    """Pauses the garbage collector.
+
+    Hypothesis has it call a function, and an interrupt that comes during such a call is lost.
+    """
+    gc.disable()
+    yield
+    gc.enable()
+
+
 def terminate(sandbox: FakeDocker) -> None:
     os.kill(os.getpid(), signal.SIGTERM)
     sandbox.closed.wait(10)
@@ -377,6 +389,7 @@ def terminate(sandbox: FakeDocker) -> None:
 
 @pytest.mark.parametrize(("first", "error"), [(fail, RuntimeError), (terminate, KeyboardInterrupt)])
 def test_a_stage_that_is_stopped_ends_soon_and_writes_nothing(
+    no_collections: None,
     small: type[FakeDocker],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
