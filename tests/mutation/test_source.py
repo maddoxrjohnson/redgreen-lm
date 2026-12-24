@@ -2,6 +2,7 @@
 
 import ast
 import re
+import threading
 import warnings
 
 import pytest
@@ -16,6 +17,24 @@ def test_quiet_compiler_hides_only_syntax_warnings() -> None:
             warnings.warn("hidden", SyntaxWarning, stacklevel=1)
             warnings.warn("kept", DeprecationWarning, stacklevel=1)
     assert [str(warning.message) for warning in shown] == ["kept"]
+
+
+def test_threads_take_turns_in_quiet_compiler() -> None:
+    entered = threading.Event()
+
+    def enter() -> None:
+        with quiet_compiler():
+            entered.set()
+
+    before = list(warnings.filters)
+    other = threading.Thread(target=enter)
+    with quiet_compiler():
+        other.start()
+        with quiet_compiler():  # the same thread can go in again
+            assert not entered.wait(0.1)
+    other.join()
+    assert entered.is_set()
+    assert list(warnings.filters) == before
 
 
 @pytest.mark.parametrize(

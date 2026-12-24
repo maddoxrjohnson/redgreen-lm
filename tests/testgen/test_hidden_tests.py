@@ -14,8 +14,8 @@ from redgreen_lm.sandbox.pool import DockerSandbox
 from redgreen_lm.testgen.corpus.base import CODE_PATH, TESTS_PATH, CorpusRecord
 from redgreen_lm.testgen.hidden_tests import (
     MAX_SHOWN,
-    PASSES,
     RECIPE,
+    REPEATS,
     Choice,
     all_tests,
     choose,
@@ -287,10 +287,12 @@ def test_a_choice_that_holds_is_confirmed_by_runs_of_both_files() -> None:
     assert confirmed(sandbox, *one_choice())
     shown, target, first = ("test_1",), ("test_2",), CODE.replace("1", "5")
     assert [(job.files[CODE_PATH], list_tests(job.files[TESTS_PATH])) for job in sandbox.jobs] == [
-        (CODE, shown), *[(CODE, target)] * PASSES,
-        (first, shown), (first, target), (MISSED, shown), (MISSED, target),
+        (CODE, shown), *[(CODE, target)] * REPEATS,
+        *[(first, shown), (first, target), (MISSED, shown), (MISSED, target)] * REPEATS,
     ]  # fmt: skip
-    assert [job.limits.timeout_s for job in sandbox.jobs] == [30.0] * (1 + PASSES) + [17.0] * 4
+    assert [job.limits.timeout_s for job in sandbox.jobs] == [120.0] * (1 + REPEATS) + [
+        17.0
+    ] * 4 * REPEATS
 
 
 def test_the_files_that_are_confirmed_are_those_of_the_example() -> None:
@@ -303,7 +305,7 @@ def test_the_files_that_are_confirmed_are_those_of_the_example() -> None:
     shown, target = task.inputs["tests"], task.gold["tests"]
     assert "f(3)" in str(shown)
     assert [job.files[TESTS_PATH] for job in sandbox.jobs] == [
-        shown, *[target] * PASSES, shown, target,
+        shown, *[target] * REPEATS, *[shown, target] * REPEATS,
     ]  # fmt: skip
 
 
@@ -330,7 +332,6 @@ def test_a_mutant_of_several_lines_is_put_in_place() -> None:
         (MISSED, ("test_1",), {"exit_code": 1}),
         (MISSED, ("test_2",), {"exit_code": 0}),
         (MISSED, ("test_2",), {"exit_code": 5}),
-        (MISSED, ("test_2",), {"error": "worker_lost"}),
     ],
 )
 def test_a_choice_that_does_not_hold_is_refused(
@@ -342,11 +343,37 @@ def test_a_choice_that_does_not_hold_is_refused(
     assert not confirmed(Fake(outcome), *one_choice())
 
 
+@pytest.mark.parametrize("code", [CODE, MISSED])
+@pytest.mark.parametrize("names", [("test_1",), ("test_2",)])
+def test_a_sandbox_that_fails_is_no_refusal(code: str, names: tuple[str, ...]) -> None:
+    def outcome(ran: str, listed: tuple[str, ...], call: int) -> dict[str, Any]:
+        failed = (ran, listed) == (code, names)
+        return {"error": "worker_lost"} if failed else as_chosen(ran, listed, call)
+
+    with pytest.raises(RuntimeError, match=r"the sandbox failed on sha256:.*: worker_lost"):
+        confirmed(Fake(outcome), *one_choice())
+
+
 def test_a_target_that_fails_once_on_the_real_code_is_refused() -> None:
     def outcome(code: str, names: tuple[str, ...], call: int) -> dict[str, Any]:
-        return {"exit_code": 1} if call == 1 + PASSES else as_chosen(code, names, call)
+        return {"exit_code": 1} if call == 1 + REPEATS else as_chosen(code, names, call)
 
     assert not confirmed(Fake(outcome), *one_choice())
+
+
+@pytest.mark.parametrize("last", [-1, 0])
+def test_a_mutant_whose_result_changes_once_is_refused(last: int) -> None:
+    choice = one_choice()
+    sandbox = Fake(as_chosen)
+    assert confirmed(sandbox, *choice)
+    calls = len(sandbox.jobs)
+
+    def outcome(code: str, names: tuple[str, ...], call: int) -> dict[str, Any]:
+        # The last run of the shown tests fails, or the last run of the target passes.
+        wrong = {"exit_code": 0 if last == 0 else 1}
+        return wrong if call == calls + last else as_chosen(code, names, call)
+
+    assert not confirmed(Fake(outcome), *choice)
 
 
 @pytest.mark.parametrize("result", [{"signal": 9, "timed_out": True}, {"exit_code": 2}])
