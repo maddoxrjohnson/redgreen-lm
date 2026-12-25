@@ -24,6 +24,7 @@ import select
 import shutil
 import signal
 import sys
+import threading
 import time
 from collections.abc import Callable, ItemsView, Iterator, KeysView, Sequence, ValuesView
 from pathlib import Path
@@ -43,6 +44,9 @@ MEMORY_BYTES = 768 * 1_048_576
 
 Address space that is only reserved does not count, as each thread reserves far more than it uses.
 """
+
+STACK_BYTES = 8 * 1_048_576
+"""Stack of each thread, all of which counts as memory. The default differs between machines."""
 
 MAX_ITEMS = 1_000
 """Most items that are read of an iterator."""
@@ -297,6 +301,7 @@ def _child(writer: int, function: Callable[..., Any], text: str, folder: Path) -
         for stream in range(3):
             os.dup2(null, stream)
         resource.setrlimit(resource.RLIMIT_DATA, (MEMORY_BYTES, MEMORY_BYTES))
+        threading.stack_size(STACK_BYTES)
         os.chdir(folder)
         line = json.dumps(outcome(function, text)).encode() + b"\n"
         while line and os.getpid() == pid:

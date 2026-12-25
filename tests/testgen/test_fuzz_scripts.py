@@ -299,7 +299,8 @@ CASES = [
     ("raise KeyboardInterrupt", "raised", "KeyboardInterrupt()"),
     ("raise BaseException(1)", "raised", "BaseException(int:1)"),
     ("def g(): g()\n    g()", "raised", "RecursionError"),
-    # Memory that threads only reserve does not count.
+    # Memory that threads only reserve does not count, but their stacks do.
+    ("return threading.stack_size()", "returned", f"int:{fuzz_replay.STACK_BYTES}"),
     ("ts = [threading.Thread(target=time.sleep, args=(0.5,)) for _ in range(50)]\n"
      "    return [t.start() for t in ts][:0]", "returned", "list[]"),
     # Processes that come back into the script, hold its pipe, or have a group or session of their
