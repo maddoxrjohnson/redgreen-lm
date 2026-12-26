@@ -139,7 +139,7 @@ def confirmed(sandbox: Sandbox, record: CorpusRecord, choice: Choice) -> bool:
         RuntimeError: if the sandbox failed, as for ``run_tests``.
     """
     shown, target = _files(record, choice)
-    mutants = [_mutated(record, run) for run in choice.killed]
+    mutants = [mutated(record, run) for run in choice.killed]
 
     def run(code: str, tests: str, limits: SandboxLimits = LIMITS) -> Baseline:
         files = {CODE_PATH: code, TESTS_PATH: tests}
@@ -308,7 +308,7 @@ def _check(record: CorpusRecord, run: MutantRunRecord) -> None:
         raise ValueError(f"run {run.id} is not of record {record.id}")
 
 
-def _mutated(record: CorpusRecord, run: MutantRunRecord) -> str:
+def mutated(record: CorpusRecord, run: MutantRunRecord) -> str:
     """Return the code of a record with the change of a run."""
     _check(record, run)
     lines = record.code.split("\n")

@@ -21,6 +21,7 @@ from redgreen_lm.testgen.build import (
     MAX_EXAMPLES,
     in_splits,
     main,
+    make_fuzz,
     make_hidden_tests,
     make_runs,
     make_splits,
@@ -28,6 +29,7 @@ from redgreen_lm.testgen.build import (
 from redgreen_lm.testgen.corpus.base import CODE_PATH, TESTS_PATH, Corpus, CorpusRecord
 from redgreen_lm.testgen.corpus.clusters import cluster
 from redgreen_lm.testgen.corpus.splits import Place, SplitRecord
+from redgreen_lm.testgen.fuzz_mutants import FuzzedMutant, FuzzRecord
 from redgreen_lm.testgen.hidden_tests import REPEATS
 from redgreen_lm.testgen.suite import list_tests
 
@@ -73,7 +75,7 @@ type Change = Callable[[SandboxJob, int], dict[str, Any] | None]
 class Fake:
     """A sandbox that runs the tests here, unless ``change`` gives another result.
 
-    ``change`` gets the job and how often the same job ran before.
+    ``change`` gets the job and how often the same job ran before. No calls are recorded.
     """
 
     def __init__(self, change: Change = lambda job, before: None) -> None:
@@ -89,6 +91,8 @@ class Fake:
             before = self.jobs.count(job)
             self.jobs.append(job)
         fields = self.change(job, before)
+        if fields is None and job.outputs == ("calls.json",):
+            fields = {"exit_code": 0, "outputs": {"calls.json": "[]"}}
         if fields is None:
             found = outcomes(job)
             lines = [
@@ -252,6 +256,40 @@ def test_a_run_of_a_record_in_no_split_is_refused(executor: Executor) -> None:
     runs = make_runs(Fake(), executor, [other])
     with pytest.raises(ValueError, match="is of no record for training or validation"):
         make_hidden_tests(Fake(), executor, [(one, row(one, "train"))], runs)
+    with pytest.raises(ValueError, match="is of no record for training or validation"):
+        make_fuzz(Fake(), executor, [one], runs)
+
+
+def test_the_record_with_the_most_survivors_is_the_first_to_be_fuzzed(
+    executor: Executor, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    few, none, many, some = (record("mbpp", name) for name in ("few", "none", "many", "some"))
+    runs = make_runs(Fake(), executor, [few, none, many, some])
+    capsys.readouterr()
+    given: list[MutantRunRecord] = []
+    for one, count in ((few, 1), (none, 0), (many, 3), (some, 2)):
+        mine = [run for run in runs if run.task_id == one.id]
+        for status in ("killed", "timeout", *["survived"] * count):
+            given.append(mine.pop().model_copy(update={"status": status}))
+    started: list[str] = []
+
+    def survivors(sandbox: Fake, one: CorpusRecord, some: Sequence[MutantRunRecord]) -> FuzzRecord:
+        started.append(one.id)
+        assert some == [run for run in given if run.task_id == one.id and run.status == "survived"]
+        mutants = [
+            FuzzedMutant(mutant_id=run.mutant_id, verdict="unclear", reason="why") for run in some
+        ]
+        return FuzzRecord(record_id=one.id, inputs=(), outcomes=(), mutants=tuple(mutants))
+
+    monkeypatch.setattr(build, "fuzz_survivors", survivors)
+    with ThreadPoolExecutor(1) as single:
+        found = make_fuzz(Fake(), single, [few, none, many, some], given)
+    assert started == [many.id, some.id, few.id]
+    assert [one.record_id for one in found] == [few.id, many.id, some.id]
+    assert capsys.readouterr().err.splitlines() == [
+        *(f"mbpp {name} cannot be compared: 'why'" for name in ("many", "some", "few")),
+        "survivors: {'unclear': 6}, from 3 records",
+    ]
 
 
 def test_only_records_for_training_and_validation_are_used() -> None:
@@ -329,9 +367,9 @@ def small(monkeypatch: pytest.MonkeyPatch) -> Iterator[type[FakeDocker]]:
 def test_the_stages_run_one_after_another(
     small: type[FakeDocker], tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for stage in ("splits", "runs", "hidden-tests"):
+    for stage in ("splits", "runs", "hidden-tests", "fuzz"):
         main([stage, str(tmp_path), "--workers", "4"])
-    names = ("splits.jsonl", "runs.jsonl", "hidden_tests.jsonl")
+    names = ("splits.jsonl", "runs.jsonl", "hidden_tests.jsonl", "fuzz.jsonl")
     assert sorted(path.name for path in tmp_path.iterdir()) == sorted(names)
     splits = list(read_records(tmp_path / names[0], SplitRecord))
     assert Counter(one.place for one in splits) == {"test": 101, "train": 5, "validation": 2}
@@ -343,6 +381,9 @@ def test_the_stages_run_one_after_another(
     for one in examples:
         source = kept[str(one.meta["record"])]
         assert (one.split, one.lineage) == (source.place, source.lineage)
+    fuzzed = {one.record_id: one for one in read_records(tmp_path / names[3], FuzzRecord)}
+    survived = Counter(run.task_id for run in runs if run.status == "survived")
+    assert {key: len(one.mutants) for key, one in fuzzed.items()} == survived
     assert all(sandbox.closed.is_set() for sandbox in small.made)
     said = capsys.readouterr().err
     assert "BigCodeBench: 103 records, 1 rows cannot be used" in said
@@ -362,7 +403,9 @@ def test_a_stage_does_not_start_out_of_order_or_twice(
     write_records(tmp_path / "splits.jsonl", [])
     assert "splits.jsonl exists" in refused("splits")
     assert "runs.jsonl is missing" in refused("hidden-tests")
-    assert "--workers must be at least 1" in refused("runs", "--workers", "0")
+    write_records(tmp_path / "runs.jsonl", [])
+    assert "hidden_tests.jsonl is missing" in refused("fuzz")
+    assert "--workers must be at least 1" in refused("fuzz", "--workers", "0")
     assert "invalid choice" in refused("other")
     assert small.made == []
 

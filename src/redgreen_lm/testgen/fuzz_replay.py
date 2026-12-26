@@ -12,6 +12,7 @@ import collections
 import contextlib
 import ctypes
 import dis
+import functools
 import hashlib
 import importlib
 import io
@@ -26,6 +27,7 @@ import signal
 import sys
 import threading
 import time
+import types
 from collections.abc import Callable, ItemsView, Iterator, KeysView, Sequence, ValuesView
 from pathlib import Path
 from typing import Any
@@ -47,6 +49,19 @@ Address space that is only reserved does not count, as each thread reserves far 
 
 STACK_BYTES = 8 * 1_048_576
 """Stack of each thread, all of which counts as memory. The default differs between machines."""
+
+TOOL_ID = 3
+"""Id for noting the lines of a call. It is none of those that Python names, such as coverage's."""
+
+WRITING = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+"""Flags of an ``open`` that can change a file."""
+
+EFFECTS = re.compile(
+    r"os\.(ch(dir|mod|own)|link|mkdir|remove|removexattr|rename|rmdir|setxattr|symlink|truncate|utime"
+    r"|putenv|unsetenv|kill|killpg|exec|fork|forkpty|posix_spawn|system)"
+    r"|pty\.spawn|subprocess\.Popen|sqlite3\.connect|socket\..*"
+)
+"""Audit events of what an outcome does not show, besides ``open``. ``shutil`` causes these too."""
 
 MAX_ITEMS = 1_000
 """Most items that are read of an iterator."""
@@ -111,17 +126,37 @@ class _Printed(io.BytesIO):
         """Do nothing."""
 
 
+class _Errors(_Printed):
+    """Stands in for standard error. Its descriptor is still the real one."""
+
+    def fileno(self) -> int:
+        """Return the descriptor of standard error."""
+        return 2
+
+
 def outcome(function: Callable[..., Any], text: str) -> dict[str, Any]:
-    """Call the function in this process and return what happened."""
+    """Call the function in this process and return what happened.
+
+    Its lines are those of the function's module that ran, also while an iterator was read. What ran
+    when the module was imported is not among them. ``hidden`` says that the call did something that
+    the rest does not show, such as writing a file. To note all this can take a level of recursion,
+    so a function that catches ``RecursionError`` may get one level less deep.
+    """
     args, kwargs = ast.literal_eval(text)
     before = describe([args, kwargs])
     printed = _Printed()
     stdout = io.TextIOWrapper(printed, "utf-8", "backslashreplace", newline="", write_through=True)
+    errors = _Errors()
+    stderr = io.TextIOWrapper(errors, "utf-8", "backslashreplace", newline="", write_through=True)
     value, error, source = None, None, None
     items: list[str] | None = None
     read: list[Any] = []
+    lines = _note_lines(_file_of(function))
+    effects: set[str] = set()
+    _add_hook()
+    _noting.append(effects)
     try:
-        with contextlib.redirect_stdout(stdout):
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             value = function(*args, **kwargs)
             if isinstance(value, Iterator) and not isinstance(value, io.IOBase):
                 items = []
@@ -133,6 +168,9 @@ def outcome(function: Callable[..., Any], text: str) -> dict[str, Any]:
                         return _row("unclear")
     except BaseException as raised:  # noqa: BLE001 - whatever is raised is the outcome
         error = raised
+    finally:
+        _noting.clear()
+        _stop_noting()
     kind = "returned" if error is None else "raised"
     try:
         said = "" if items is None else f"{_type_name(type(value))}[{', '.join(items)}]"
@@ -149,7 +187,52 @@ def outcome(function: Callable[..., Any], text: str) -> dict[str, Any]:
             raise ValueError("an address was printed")
     except BaseException:  # noqa: BLE001 - a repr may raise anything
         return _row("unclear")
-    return _row(kind, _cut(said), source, None if after == before else _cut(after), _cut(shown))
+    changed = None if after == before else _cut(after)
+    # A repr in angle brackets is Python's way to show an object of which it does not show all.
+    partly = len(read) == MAX_ITEMS or ":<" in said + after
+    hidden = bool(effects or errors.getvalue() or partly)
+    return _row(kind, _cut(said), source, changed, _cut(shown), sorted(lines), hidden)
+
+
+_noting: list[set[str]] = []
+"""The set for the effects of the call that runs now, or nothing."""
+
+
+@functools.cache  # as a hook cannot be removed
+def _add_hook() -> None:
+    """Have ``_audit`` called for each audit event of this process."""
+    sys.addaudithook(_audit)
+
+
+def _audit(event: str, args: tuple[Any, ...]) -> None:
+    """Note an event of the call that runs now. An error here would stop what the call does."""
+    for effects in _noting:
+        flags = [arg for arg in args[2:3] if type(arg) is int] if event == "open" else []
+        if EFFECTS.fullmatch(event) or any(one & WRITING for one in flags):
+            effects.add(event)
+
+
+def _note_lines(path: str | None) -> set[int]:
+    """Return a set that gets each line of the file that runs from now on, in any thread."""
+    seen: set[int] = set()
+
+    def note(code: types.CodeType, line: int) -> object:
+        if code.co_filename == path:
+            seen.add(line)
+        return sys.monitoring.DISABLE  # for this line only, as once is enough
+
+    sys.monitoring.use_tool_id(TOOL_ID, "lines")
+    sys.monitoring.restart_events()  # for the lines that an earlier call has run
+    sys.monitoring.register_callback(TOOL_ID, sys.monitoring.events.LINE, note)
+    sys.monitoring.set_events(TOOL_ID, sys.monitoring.events.LINE)
+    return seen
+
+
+def _stop_noting() -> None:
+    """Undo ``_note_lines``. To free the id does not stop the events."""
+    sys.monitoring.set_events(TOOL_ID, sys.monitoring.events.NO_EVENTS)
+    sys.monitoring.register_callback(TOOL_ID, sys.monitoring.events.LINE, None)
+    sys.monitoring.free_tool_id(TOOL_ID)
 
 
 def describe(value: object) -> str:
@@ -197,14 +280,22 @@ def _describe_error(error: BaseException, function: Callable[..., Any]) -> str:
     name, trace = _type_name(type(error)), error.__traceback__
     while trace is not None and trace.tb_next is not None:
         trace = trace.tb_next
-    module = sys.modules.get(getattr(function, "__module__", ""))
     if type(error) is not SystemExit:
-        if trace is None or trace.tb_frame.f_code.co_filename != getattr(module, "__file__", None):
+        if trace is None or trace.tb_frame.f_code.co_filename != _file_of(function):
             return name
         if dis.opname[trace.tb_frame.f_code.co_code[trace.tb_lasti]] != "RAISE_VARARGS":
             return name
     said = ", ".join(map(describe, error.args))
     return name if ADDRESS.search(said) else f"{name}({said})"
+
+
+def _file_of(function: Callable[..., Any]) -> str | None:
+    """Return the file of ``solution``, or else that of the function's module if it has one.
+
+    A function that a library has wrapped may be of a module of that library.
+    """
+    module = sys.modules.get("solution") or sys.modules.get(getattr(function, "__module__", ""))
+    return getattr(module, "__file__", None)
 
 
 def _type_name(kind: type) -> str:
@@ -238,9 +329,14 @@ def _row(
     source: str | None = None,
     changed: str | None = None,
     printed: str = "",
+    lines: Sequence[int] = (),
+    hidden: bool = False,
 ) -> dict[str, Any]:
-    """Return an outcome: what happened, and the texts that describe it."""
-    return {"kind": kind, "text": text, "source": source, "changed": changed, "printed": printed}
+    """Return an outcome: what happened, the texts that describe it, and what else was noted."""
+    return {
+        "kind": kind, "text": text, "source": source, "changed": changed, "printed": printed,
+        "lines": [*lines], "hidden": hidden,
+    }  # fmt: skip
 
 
 def _forked(
