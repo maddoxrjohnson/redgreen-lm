@@ -8,6 +8,8 @@ stage that fails or is stopped writes nothing:
 - ``runs`` writes ``runs.jsonl``: a ``MutantRunRecord`` for each mutant of the records for training
   and validation, run against all tests of the record.
 - ``hidden-tests`` writes ``hidden_tests.jsonl``: examples from ``hidden_tests``, as ``TaskRecord``.
+- ``fuzz`` writes ``fuzz.jsonl``: a ``FuzzRecord`` for each record with mutants that survive all its
+  tests, with the inputs that tell them apart from the real code.
 
 A file that exists is never replaced. The datasets are downloaded to ``DIR/datasets``. All of their
 code runs in the sandbox, which needs Docker. No test of HumanEval is run.
@@ -33,6 +35,7 @@ from redgreen_lm.testgen.corpus.clusters import cluster
 from redgreen_lm.testgen.corpus.humaneval import load_humaneval
 from redgreen_lm.testgen.corpus.mbpp import load_mbpp
 from redgreen_lm.testgen.corpus.splits import TEST, SplitRecord, assign
+from redgreen_lm.testgen.fuzz_mutants import FuzzRecord, fuzz_survivors
 from redgreen_lm.testgen.hidden_tests import (
     REPEATS,
     all_tests,
@@ -42,7 +45,10 @@ from redgreen_lm.testgen.hidden_tests import (
     run_tests,
 )
 
-STAGES = {"splits": "splits.jsonl", "runs": "runs.jsonl", "hidden-tests": "hidden_tests.jsonl"}
+STAGES = {
+    "splits": "splits.jsonl", "runs": "runs.jsonl", "hidden-tests": "hidden_tests.jsonl",
+    "fuzz": "fuzz.jsonl",
+}  # fmt: skip
 """The file that each stage writes."""
 
 MAX_EXAMPLES = 3
@@ -141,11 +147,7 @@ def make_hidden_tests(
         ValueError: if a run is of none of the records.
         RuntimeError: if the sandbox failed, as for ``run_tests``.
     """
-    by_record: dict[str, list[MutantRunRecord]] = {one.id: [] for one, _ in records}
-    for run in runs:
-        if run.task_id not in by_record:
-            raise ValueError(f"run {run.id} is of no record for training or validation")
-        by_record[run.task_id].append(run)
+    by_record = _by_record([one for one, _ in records], runs)
     if bare := sum(not some for some in by_record.values()):
         _say(f"{bare} of {len(records)} records have no runs")
 
@@ -174,6 +176,44 @@ def make_hidden_tests(
     _say(f"examples: {dict(Counter(one.split for one in examples))}, from {used} records")
     _say(f"refused: {refusals} of {refusals + len(examples)}")
     return examples
+
+
+def make_fuzz(
+    sandbox: Sandbox,
+    executor: Executor,
+    records: Sequence[CorpusRecord],
+    runs: Iterable[MutantRunRecord],
+) -> list[FuzzRecord]:
+    """Return what ``fuzz_survivors`` finds out about each record with mutants that survived.
+
+    They are in the order of ``records``. Those without an outcome to compare with are reported.
+
+    Args:
+        sandbox: The sandbox to run in.
+        executor: Works on several records at once.
+        records: The records for training and validation.
+        runs: What ``make_runs`` returned for them.
+
+    Raises:
+        ValueError: if a run is of none of the records.
+        RuntimeError: if the sandbox failed, as for ``fuzz_survivors``.
+    """
+    survivors = {
+        key: [run for run in some if run.status == "survived"]
+        for key, some in _by_record(records, runs).items()
+    }
+    kept = [one for one in records if survivors[one.id]]
+    # The most work first, as each record keeps one worker busy to its end.
+    order = sorted(kept, key=lambda one: -len(survivors[one.id]))
+    rows = executor.map(lambda one: fuzz_survivors(sandbox, one, survivors[one.id]), order)
+    found: dict[str, FuzzRecord] = {}
+    for one, row in _each(rows, order):
+        found[one.id] = row
+        if not any(row.outcomes):
+            _say(f"{one.dataset} {one.source_id} cannot be compared: {row.mutants[0].reason!r}")
+    verdicts = Counter(mutant.verdict for row in found.values() for mutant in row.mutants)
+    _say(f"survivors: {dict(verdicts)}, from {len(found)} records")
+    return [found[one.id] for one in kept]
 
 
 def in_splits(
@@ -242,8 +282,23 @@ def main(argv: Sequence[str] | None = None) -> None:
                 made = make_runs(sandbox, executor, [one for one, _ in kept])
             else:
                 runs = read_records(files["runs"], MutantRunRecord)
-                made = make_hidden_tests(sandbox, executor, kept, runs)
+                if args.stage == "hidden-tests":
+                    made = make_hidden_tests(sandbox, executor, kept, runs)
+                else:
+                    made = make_fuzz(sandbox, executor, [one for one, _ in kept], runs)
     _say(f"{write_records(target, made)} lines in {target}")
+
+
+def _by_record(
+    records: Iterable[CorpusRecord], runs: Iterable[MutantRunRecord]
+) -> dict[str, list[MutantRunRecord]]:
+    """Return the runs of each record, by its id. A run of no record is a ``ValueError``."""
+    found: dict[str, list[MutantRunRecord]] = {one.id: [] for one in records}
+    for run in runs:
+        if run.task_id not in found:
+            raise ValueError(f"run {run.id} is of no record for training or validation")
+        found[run.task_id].append(run)
+    return found
 
 
 def _each[R, T](results: Iterable[T], items: Sequence[R]) -> Iterator[tuple[R, T]]:

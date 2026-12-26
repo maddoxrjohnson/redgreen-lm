@@ -3,6 +3,7 @@
 import collections
 import functools
 import hashlib
+import importlib
 import io
 import json
 import re
@@ -18,7 +19,7 @@ import pytest
 
 from redgreen_lm.testgen import fuzz_record, fuzz_replay
 from redgreen_lm.testgen.fuzz_record import MAX_CALLS, Recorder, literal
-from redgreen_lm.testgen.fuzz_replay import MAX_TEXT, describe, outcome
+from redgreen_lm.testgen.fuzz_replay import MAX_TEXT, TOOL_ID, describe, outcome
 
 QUICK_S = 30.0
 """Seconds for a call that ends by itself, far more than it needs on a busy machine."""
@@ -124,7 +125,7 @@ def test_the_script_replays_the_inputs(tmp_path: Path) -> None:
     (tmp_path / "solution.py").write_text(code)
     script(tmp_path, fuzz_replay, "fuzz_replay.py", inputs=["([1], {})", "(['a'], {})"],
            seconds=QUICK_S, max_slow=1)  # fmt: skip
-    empty = {"changed": None, "printed": "[]\n"}
+    empty = {"changed": None, "printed": "[]\n", "lines": [4, 5], "hidden": False}
     assert json.loads((tmp_path / "outcomes.json").read_text()) == [
         {"kind": "returned", "text": "int:2", "source": "2", **empty},
         {"kind": "raised", "text": "TypeError", "source": None, **empty},
@@ -170,9 +171,10 @@ def test_an_outcome_has_all_that_can_be_seen() -> None:
 
     found = call(change, "([[0]], {})")
     assert found.pop("source") in ("{'a', 'b'}", "{'b', 'a'}")
+    assert [n - change.__code__.co_firstlineno for n in found.pop("lines")] == [1, 2, 3]
     assert found == {
         "kind": "returned", "text": "set{str:'a', str:'b'}", "printed": "é",
-        "changed": "list[list[list[int:0, int:1]], dict{}]",
+        "changed": "list[list[list[int:0, int:1]], dict{}]", "hidden": False,
     }  # fmt: skip
     assert call(lambda: Number(1))["source"] is None
     assert call(lambda: range(3).__iter__())["text"] == "range_iterator[int:0, int:1, int:2]"
@@ -185,6 +187,113 @@ def test_an_outcome_has_all_that_can_be_seen() -> None:
     found = call(fail, "([[0]], {})")
     assert (found["kind"], found["text"], found["printed"]) == ("raised", "KeyError()", "\\xff")
     assert "characters, sha256" in found["changed"]
+
+
+TRACED = """\
+import json, sys, threading
+
+def helper(n):
+    if n > 1:
+        return "big"
+    return "small"
+
+def f(n):
+    if n < 0:
+        raise ValueError(n)
+    return helper(n)
+
+def items(n):
+    yield 1
+    yield helper(n)
+
+def library(n):
+    return json.loads("[" * n)
+
+def leave(n):
+    sys.exit(n)
+
+def threaded(n):
+    thread = threading.Thread(target=helper, args=(n,))
+    thread.start()
+    thread.join()
+
+def unclear(n):
+    yield object()
+"""
+TRACES = [
+    ("f", 2, [4, 5, 9, 11]), ("f", 0, [4, 6, 9, 11]), ("f", -1, [9, 10]), ("f", "a", [9]),
+    ("items", 0, [4, 6, 14, 15]), ("library", 1, [18]), ("leave", 0, [21]), ("unclear", 0, []),
+    ("threaded", 0, [4, 6, 24, 25, 26]),
+]  # fmt: skip
+
+
+def test_the_lines_of_the_module_that_a_call_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "traced.py").write_text(TRACED)
+    monkeypatch.syspath_prepend(tmp_path)
+    module = importlib.import_module("traced")
+    on = sys.monitoring
+    assert TOOL_ID not in (on.DEBUGGER_ID, on.COVERAGE_ID, on.PROFILER_ID, on.OPTIMIZER_ID)
+    for name, n, lines in TRACES * 2:  # a line that ran before is seen again
+        assert (name, n, call(getattr(module, name), f"([{n!r}], {{}})")["lines"]) == (
+            name,
+            n,
+            lines,
+        )
+        assert on.get_tool(TOOL_ID) is None
+        on.use_tool_id(TOOL_ID, "test")
+        left = on.get_events(TOOL_ID), on.register_callback(TOOL_ID, on.events.LINE, None)
+        on.free_tool_id(TOOL_ID)
+        assert left == (0, None)
+
+
+HIDDEN = [
+    *(f"open('here', '{mode}').close()" for mode in ("w", "a", "r+")), "open('b', 'x').close()",
+    "os.close(os.open('b', os.O_CREAT))", "os.mkdir('b')", "os.rmdir('made')", "os.remove('here')",
+    "os.rename('here', 'b')", "os.link('here', 'b')", "os.symlink('here', 'b')",
+    "os.truncate('here', 0)", "os.chmod('here', 0o600)", "os.chown('here', -1, -1)",
+    "os.utime('here')", "os.chdir('made')", "shutil.copy('here', 'b')", "shutil.rmtree('made')",
+    "os.putenv('FUZZ', '1')", "os.unsetenv('FUZZ')", "subprocess.run('true', stderr=sys.stderr)",
+    "os.system('true')", "os.waitpid(os.fork() or os._exit(0), 0)", "os.execv('/none', ['a'])",
+    "os.waitpid(os.posix_spawn('/bin/true', ['true'], {}), 0)", "os.kill(os.getpid(), 0)",
+    "socket.socket().close()", "socket.gethostname()", "sqlite3.connect(':memory:').close()",
+    "print('a', file=sys.stderr)", "sys.stderr.buffer.write(b'a')",
+    "sys.stderr.write('a') and sys.stderr.close()", "iter(range(1_000))", "logging.getLogger('a')",
+    "iter([logging.getLogger('a')])", "n.append(logging.getLogger('a'))",
+    "raise_it(ValueError(logging.getLogger('a')))", "os.close(os.open('here', os.O_WRONLY))",
+    "os.killpg(os.getpgrp(), 0)", "os.setxattr('here', 'user.a', b'1')",
+    "os.removexattr('here', 'user.a')",
+]  # fmt: skip
+SHOWN = [
+    "open('here').close()", "os.close(os.open('here', os.O_RDONLY))", "os.listdir()", "print('a')",
+    "importlib.reload(importlib.import_module('colorsys')).__name__",
+    "iter(range(999))", "int('a')", "'<a>'", "sys.audit('open', 'a')", "n.append(1)",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("text", "hidden"), [*((one, True) for one in HIDDEN), *((one, False) for one in SHOWN)]
+)
+def test_it_is_noted_what_an_outcome_does_not_show(
+    text: str, hidden: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)  # as in a job
+    (tmp_path / "made").mkdir()
+    (tmp_path / "here").write_text("a")
+    names = {**globals()}
+    exec("import logging, os, socket, sqlite3", names)
+    found = call(lambda n: eval(text, names, {"n": n}), "([[]], {})")
+    assert (found["kind"] != "unclear", found["hidden"]) == (True, hidden)
+    assert fuzz_replay._noting == []
+    assert call(lambda: 1)["hidden"] is False
+
+
+def test_the_lines_are_those_of_the_solution(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "solution", sys.modules[__name__])
+    wrapped = functools.partial(raise_it, KeyError())  # its module is functools
+    assert call(wrapped)["lines"] == [raise_it.__code__.co_firstlineno + 1]
 
 
 def rewrap() -> None:
@@ -397,6 +506,7 @@ def test_a_slow_call_is_killed_with_its_children(tmp_path: Path) -> None:
     found = replayed(tmp_path, code, inputs, seconds=3.0, max_slow=2)
     assert [one["kind"] for one in found] == ["returned", "timeout", "returned", "timeout"]
     assert found[2]["text"] == "tuple[list[], list[]]"
+    assert [bool(one["lines"]) for one in found] == [True, False, True, False]
     pids = (tmp_path / "pids").read_text().split()
     assert len(pids) == 2
     assert not [pid for pid in pids if Path("/proc", pid).exists()]

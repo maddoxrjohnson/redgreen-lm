@@ -2,7 +2,8 @@
 
 The inputs start from the calls that a record's own tests make, and more come from small changes to
 them. An outcome is what the function returns or raises, what it prints, and its arguments if it
-changed them. What it does to files is not seen, and neither is what it writes to standard error.
+changed them. Of most other things that it does, such as writing to a file or to standard error, it
+is only noted that there was one. Changes to the state of a module are not seen at all.
 
 The code runs in the sandbox only. An input is the text of a literal, ``([arguments], {keywords})``.
 What comes back from the sandbox is checked and never run. A run without a usable answer raises
@@ -21,6 +22,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import FailFast, Field, TypeAdapter, ValidationError
 
+from redgreen_lm.common.records import PositiveInt
 from redgreen_lm.mutation.runner import DEFAULT_ARGV, JOB_ENV
 from redgreen_lm.mutation.source import quiet_compiler
 from redgreen_lm.sandbox.api import (
@@ -79,11 +81,11 @@ _Text = Annotated[str, Field(max_length=fuzz_replay.MAX_TEXT + 200)]
 class NoAnswer(Exception):
     """The code ran, but the job ended without a usable answer. The message says how it ended.
 
-    For the replay of a changed function this is a difference: the real one gave an answer.
+    For a changed function this shows no difference, as the job may have failed for another reason.
     """
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class Outcome:
     """What a function did on one input. Two are equal if nothing tells them apart.
 
@@ -97,13 +99,22 @@ class Outcome:
             with ``ast.literal_eval`` only. It is not compared, as the order of a set may differ.
         changed: The arguments after the call, if they are not as before.
         printed: What was printed.
+        lines: The lines of the function's module that the call ran, in order; none for the last
+            three kinds. They are not compared.
+        hidden: Whether the call did something that the other fields do not show: it wrote to a file
+            or to standard error, started a process, used the network, or gave a value that has no
+            full text. It is not compared, and false for the last three kinds. Not noticed is what
+            goes through a stream or file that was opened on import, what a C library writes, such
+            as that of ``dbm``, and what happens after the call.
     """
 
     kind: Literal["returned", "raised", "timeout", "crashed", "unclear"]
     text: _Text
-    source: _Text | None = field(compare=False)
-    changed: _Text | None
+    source: _Text | None = field(default=None, compare=False)  # record files leave None out
+    changed: _Text | None = None
     printed: _Text
+    lines: Annotated[tuple[PositiveInt, ...], FailFast()] = field(compare=False)
+    hidden: bool = field(compare=False)
 
 
 # At the first error, as output of the wrong form can have millions of them.

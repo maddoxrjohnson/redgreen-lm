@@ -80,7 +80,7 @@ def writing(text: str) -> Fake:
 
 def row(**changes: Any) -> dict[str, Any]:
     fields = {"kind": "returned", "text": "int:1", "source": "1", "changed": None, "printed": ""}
-    return fields | changes
+    return {**fields, "lines": [1], "hidden": False, **changes}
 
 
 def test_recorded_calls_are_the_different_usable_ones_in_order() -> None:
@@ -121,7 +121,11 @@ def test_text_that_is_not_a_usable_call_is_left_out(text: str) -> None:
 @pytest.mark.parametrize(
     "text", ["", "[", "{}", "[1, 1]", "null", "[" * 100_000, '["\\ud800"]', json.dumps([row(), 1]),
              json.dumps([row(kind="other")]), json.dumps([row(text="a" * 5_000)]),
-             json.dumps([row(printed=None)])]
+             json.dumps([row(printed=None)]), json.dumps([row(lines=["a", "b"])]),
+             json.dumps([row(lines=[0])]), json.dumps([row(lines=[True])]),
+             json.dumps([row(hidden=1)]),
+             *(json.dumps([{key: value for key, value in row().items() if key != gone}])
+               for gone in ("lines", "hidden"))]
 )  # fmt: skip
 def test_output_of_the_wrong_form_is_no_answer(text: str) -> None:
     with pytest.raises(NoAnswer, match="form") as calls:
@@ -266,7 +270,7 @@ def three_runs(odd: dict[tuple[int, int], dict[str, Any]]) -> Fake:
         candidates.extend([] if candidates else inputs)
         run = len(fake.jobs) - 1
         rows = [
-            row(source=str(run)) | odd.get((0, at), {}) | odd.get((run, at), {})
+            row(source=str(run), lines=[run]) | odd.get((0, at), {}) | odd.get((run, at), {})
             for at in map(candidates.index, inputs)
         ]
         return {"outputs": {"outcomes.json": json.dumps(rows)}}
@@ -291,7 +295,7 @@ def test_only_outcomes_that_three_runs_agree_on_are_given() -> None:
     assert [at for at in range(20) if given.get(candidates[at], 0) is None] == [3, 4, 5, 6]
     assert given[candidates[7]] == outcome(**raised)
     assert given[candidates[8]] == outcome()
-    assert {one.source for one in given.values() if one} == {"2"}
+    assert {(one.source, one.lines) for one in given.values() if one} == {("2", (2,))}
     assert [(run["seconds"], run["max_slow"]) for run in runs] == [
         (CANDIDATE_S, CANDIDATES), (INPUT_S, INPUTS), (INPUT_S, INPUTS),
     ]  # fmt: skip
